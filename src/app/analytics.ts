@@ -85,4 +85,6 @@ export type AnalyticsEvent =
   | 'result_shared'
   | 'leaderboard_viewed'
   | 'helper_used'
-  | 'practice_started';
+  | 'practice_started'
+  | 'reminder_added'
+  | 'reminder_visit';
