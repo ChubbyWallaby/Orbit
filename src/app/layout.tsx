@@ -16,7 +16,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: 'Orbit',
   description,
-  // the preview image itself comes from app/opengraph-image.png and twitter-image.png
+  // each page address sets its own preview title and image (page.tsx, og/route.tsx)
   openGraph: { title: 'Orbit: a daily light-bending puzzle', description, url: SITE_URL, siteName: 'Orbit', type: 'website' },
   twitter: { card: 'summary_large_image', title: 'Orbit: a daily light-bending puzzle', description },
   // added to the home screen (manifest.ts): the iPhone icon and title

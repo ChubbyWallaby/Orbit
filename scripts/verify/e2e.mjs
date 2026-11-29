@@ -174,6 +174,70 @@ async function remindMe(page) {
   return { ics: fs.readFileSync(file, 'utf8'), href: await link.getAttribute('href') };
 }
 
+// ---- link previews (no browser: what a link-preview crawler fetches) ----
+
+const FB_BOT = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
+const metaTag = (html, attr, key) => html.match(new RegExp(`<meta ${attr}="${key}" content="([^"]*)"`))?.[1]?.replaceAll('&amp;', '&');
+
+/** og:image and twitter:image of a page, read as a crawler sees them; both must sit in <head>. */
+async function previewTags(url, ua = FB_BOT) {
+  const res = await fetch(APP + url, { headers: { 'user-agent': ua } });
+  assert(res.status === 200, `${url} answered ${res.status}`);
+  const html = await res.text();
+  const head = ua === FB_BOT ? html.slice(0, html.indexOf('</head>')) : html;
+  const og = metaTag(head, 'property', 'og:image'), tw = metaTag(head, 'name', 'twitter:image');
+  assert(og, `${url}: no og:image${ua === FB_BOT ? ' in <head>' : ''}`);
+  assert(tw, `${url}: no twitter:image${ua === FB_BOT ? ' in <head>' : ''}`);
+  assert(og === tw, `${url}: og:image ${og} and twitter:image ${tw} differ`);
+  assert(metaTag(head, 'name', 'twitter:card') === 'summary_large_image', `${url}: twitter:card is not summary_large_image`);
+  return new URL(og);
+}
+
+/** Fetches a preview image from the local app and checks it is a 1200x630 PNG with a long cache life. */
+async function checkImage(imageUrl) {
+  assert(imageUrl.origin === SITE, `image is not on ${SITE}: ${imageUrl}`);
+  const res = await fetch(APP + imageUrl.pathname + imageUrl.search);
+  assert(res.status === 200, `${imageUrl.pathname}${imageUrl.search} answered ${res.status}`);
+  assert(res.headers.get('content-type') === 'image/png', `content-type is ${res.headers.get('content-type')}`);
+  const cache = res.headers.get('cache-control') ?? '';
+  assert(/public/.test(cache) && /max-age=\d{5,}/.test(cache), `cache-control is "${cache}"`);
+  const png = Buffer.from(await res.arrayBuffer());
+  assert(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'not a PNG');
+  const [w, h] = [png.readUInt32BE(16), png.readUInt32BE(20)];
+  assert(w === 1200 && h === 630, `image is ${w}x${h}, not 1200x630`);
+}
+
+async function linkPreviews() {
+  const today = utcDay(), yesterday = utcDay(new Date(Date.now() - 86400000));
+  const shapes = [
+    { name: 'today (/ and /?ref=share)', urls: ['/', '/?ref=share'], q: { mode: 'daily', day: today } },
+    { name: 'a past day (?day=)', urls: [`/?day=${yesterday}`, `/?ref=share&day=${yesterday}`], q: { mode: 'archive', day: yesterday } },
+    { name: 'a Voyage level (?voyage=)', urls: ['/?voyage=7', '/?ref=share&voyage=7'], q: { mode: 'voyage', level: '7' } },
+  ];
+  for (const s of shapes) {
+    await r.check(`link preview: ${s.name} carries og:image and twitter:image for its own 1200x630 PNG`, async () => {
+      let img;
+      for (const url of s.urls) {
+        img = await previewTags(url);
+        assert(img.pathname === '/og', `${url}: og:image points at ${img.pathname}, not /og`);
+        for (const [k, v] of Object.entries(s.q)) assert(img.searchParams.get(k) === v, `${url}: og:image has ${k}=${img.searchParams.get(k)}, expected ${v}`);
+        // a full browser gets the same tags (streamed into the page rather than the head)
+        const plain = await previewTags(url, devices['iPhone 13'].userAgent);
+        assert(plain.href === img.href, `${url}: a browser gets ${plain.href}, a crawler ${img.href}`);
+      }
+      await checkImage(img);
+    });
+  }
+  await r.check('link preview: puzzles that are not out yet, or do not exist, get no image', async () => {
+    for (const q of [`mode=daily&day=${utcDay(new Date(Date.now() + 2 * 86400000))}`, 'mode=archive&day=2020-01-01', 'mode=voyage&level=0', 'mode=nope']) {
+      const res = await fetch(`${APP}/og?${q}`);
+      assert(res.status === 404, `/og?${q} answered ${res.status}, not 404`);
+    }
+    const img = await previewTags('/?day=2099-01-01');
+    assert(img.searchParams.get('mode') === 'daily', `a future ?day= previews ${img.search}, not today`);
+  });
+}
+
 // ---- the checks ----
 
 async function dailyFlows() {
@@ -541,6 +605,7 @@ async function main() {
     return ctx;
   };
   try {
+    await linkPreviews();
     await reminderFiles();
     await dailyFlows();
     await archiveFlow();
