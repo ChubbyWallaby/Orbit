@@ -153,4 +153,9 @@ tr.gap td { text-align: center; color: var(--dim); padding: 2px; border: none; }
 .days .ds.won { color: var(--beacon); }
 .days .ds.lost { color: var(--dim); }
 .big.stars { color: var(--gold); letter-spacing: 0.08em; }
+/* Remind me tomorrow (result card) */
+.reminder { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.reminder .stakes b { color: var(--gold); font-weight: 600; margin-right: 4px; }
+.reminder a.btn { text-align: center; text-decoration: none; color: var(--ink); border-color: rgba(92, 242, 192, 0.45); }
+.reminder .hint { font-size: 13px; }
 .more-cta { border-color: rgba(255, 207, 112, 0.45); color: var(--gold); }

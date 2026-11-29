@@ -112,6 +112,68 @@ async function playToEnd(page, endpoint = '/api/shot') {
 
 const pageJson = (page, url) => page.evaluate((u) => fetch(u, { headers: { 'x-orbit-pid': localStorage.getItem('orbit:pid') ?? '' } }).then((x) => x.json()), url);
 
+// ---- streak reminder: calendar file, web app manifest, icons ----
+
+/** Checks a calendar file: one VEVENT, repeating daily, linking to ?ref=reminder (and starting when asked). */
+function checkIcs(ics, start) {
+  assert(ics.endsWith('\r\n') && !/[^\r]\n/.test(ics), 'lines do not end in CRLF');
+  const lines = ics.replace(/\r\n[ \t]/g, '').split('\r\n').filter(Boolean);
+  assert(lines[0] === 'BEGIN:VCALENDAR' && lines.at(-1) === 'END:VCALENDAR', 'not one VCALENDAR');
+  assert(lines.includes('VERSION:2.0'), 'no VERSION:2.0');
+  const events = lines.filter((l) => l === 'BEGIN:VEVENT').length;
+  assert(events === 1 && lines.filter((l) => l === 'END:VEVENT').length === 1, `${events} VEVENTs, not 1`);
+  const rrule = lines.filter((l) => l.startsWith('RRULE:'));
+  assert(rrule.length === 1 && rrule[0] === 'RRULE:FREQ=DAILY', `RRULE is ${rrule.join(' | ') || 'missing'}`);
+  assert(lines.includes(`URL:${SITE}/?ref=reminder`), `URL is ${lines.find((l) => l.startsWith('URL:')) ?? 'missing'}`);
+  assert(lines.some((l) => l.startsWith('UID:')) && lines.some((l) => /^DTSTAMP:\d{8}T\d{6}Z$/.test(l)), 'no UID or DTSTAMP');
+  if (start) assert(lines.includes(`DTSTART:${start.date.replace(/-/g, '')}T${start.time.replace(':', '')}00`), `DTSTART is ${lines.find((l) => l.startsWith('DTSTART')) ?? 'missing'}, expected ${start.date} ${start.time}`);
+}
+
+async function reminderFiles() {
+  await r.check('reminder: /reminder.ics is a valid calendar file with one daily event linking to ?ref=reminder', async () => {
+    const res = await fetch(`${APP}/reminder.ics?date=2030-01-02&time=19:00`);
+    assert(res.status === 200, `answered ${res.status}`);
+    assert(/^text\/calendar/.test(res.headers.get('content-type') ?? ''), `content-type is ${res.headers.get('content-type')}`);
+    checkIcs(await res.text(), { date: '2030-01-02', time: '19:00' });
+    // made-up values cannot add lines to the file
+    const bad = await (await fetch(`${APP}/reminder.ics?date=${encodeURIComponent('x\r\nBEGIN:VEVENT')}&time=${encodeURIComponent('9\r\nRRULE:FREQ=HOURLY')}`)).text();
+    checkIcs(bad);
+  });
+
+  await r.check('reminder: the web app manifest is valid, linked from the page, and its icons are PNGs of the stated size', async () => {
+    const html = await (await fetch(APP + '/')).text();
+    const href = html.match(/<link rel="manifest" href="([^"]+)"/)?.[1];
+    assert(href, 'the page has no <link rel="manifest">');
+    const res = await fetch(APP + href);
+    assert(res.status === 200, `${href} answered ${res.status}`);
+    const m = await res.json();
+    assert(m.name && m.short_name, 'no name or short_name');
+    assert(m.start_url === '/?ref=reminder', `start_url is ${m.start_url}`);
+    assert(['standalone', 'fullscreen', 'minimal-ui'].includes(m.display), `display is ${m.display}`);
+    const any = m.icons.filter((i) => (i.purpose ?? 'any').includes('any')).map((i) => i.sizes);
+    assert(any.includes('192x192') && any.includes('512x512'), `icons are ${any.join(', ')}; installing needs 192x192 and 512x512`);
+    for (const icon of m.icons) {
+      const img = await fetch(new URL(icon.src, APP));
+      assert(img.status === 200 && img.headers.get('content-type') === 'image/png', `${icon.src} answered ${img.status} ${img.headers.get('content-type')}`);
+      const png = Buffer.from(await img.arrayBuffer());
+      const size = `${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`;
+      assert(png.subarray(1, 4).toString() === 'PNG' && size === icon.sizes, `${icon.src} is ${size}, the manifest says ${icon.sizes}`);
+    }
+    const apple = html.match(/<link rel="apple-touch-icon" href="([^"]+)"/)?.[1];
+    assert(apple && (await fetch(new URL(apple.replaceAll('&amp;', '&'), APP))).status === 200, 'no working apple-touch-icon');
+  });
+}
+
+/** Presses Remind me tomorrow and returns the downloaded calendar file and the link it came from. */
+async function remindMe(page) {
+  const link = page.locator('.card').getByRole('link', { name: 'Remind me tomorrow' });
+  await link.waitFor({ timeout: 5000 });
+  // Promise.all handles both, so a missing download is a failed check, not an unhandled rejection
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), link.click()]);
+  const file = await dl.path();
+  return { ics: fs.readFileSync(file, 'utf8'), href: await link.getAttribute('href') };
+}
+
 // ---- link previews (no browser: what a link-preview crawler fetches) ----
 
 const FB_BOT = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
@@ -244,6 +306,23 @@ async function dailyFlows() {
     assert(copies[0] === (await card.locator('.share').innerText()).trim(), 'the copied text is not the text on the card');
     assert(new URLSearchParams(search).get('ref') === 'share', `the address lost ref=share (now "${search}")`);
     await page.mouse.click(5, 5); // the result card closes on a click outside it
+  });
+
+  await r.check('reminder: the result card shows the streak and what a skipped day costs, and Remind me tomorrow downloads a daily event', async () => {
+    assert(finished, 'needs a finished game');
+    await page.getByRole('button', { name: 'Your result' }).click();
+    const box = page.locator('.card .reminder');
+    await box.waitFor({ timeout: 5000 });
+    const text = await box.innerText();
+    // all three daily shots miss here (the solution is secret), so the streak is 0
+    assert(text.includes('No streak yet') && text.includes('Light the beacon tomorrow to start a new streak.'), `the reminder box reads "${text.replace(/\s+/g, ' ')}"`);
+    const { ics, href } = await remindMe(page);
+    const local = await page.evaluate(() => { const d = new Date(); d.setDate(d.getDate() + 1); return { date: d.toLocaleDateString('sv-SE'), time: String(new Date().getHours()).padStart(2, '0') + ':00' }; });
+    checkIcs(ics, local);
+    assert(href === `/reminder.ics?date=${local.date}&time=${encodeURIComponent(local.time)}`, `the button links to ${href}`);
+    // an iPhone has no install prompt: it gets the how-to line instead of a button
+    assert(text.includes('Add to Home Screen') && !(await box.getByRole('button').count()), 'the iPhone how-to is missing, or an install button is shown with no install prompt');
+    await page.mouse.click(5, 5);
   });
 
   await r.check('the daily flow raised no page errors', async () => assert(!errors.length, errors[0]));
@@ -385,6 +464,18 @@ async function analyticsOn(mockLog) {
     await page.waitForTimeout(300);
     await page.evaluate(() => window.__release?.());
     await page.waitForTimeout(300);
+    // Remind me tomorrow pressed twice, then the browser's install prompt (a stand-in) accepted: one reminder_added each
+    await remindMe(page);
+    await remindMe(page);
+    await page.evaluate(() => {
+      const e = new Event('beforeinstallprompt', { cancelable: true });
+      e.prompt = async () => { window.__prompted = (window.__prompted ?? 0) + 1; };
+      e.userChoice = Promise.resolve({ outcome: 'accepted' });
+      dispatchEvent(e);
+    });
+    await page.locator('.card').getByRole('button', { name: 'Add Orbit to your home screen' }).click();
+    await page.locator('.card').getByRole('button', { name: 'Add Orbit to your home screen' }).waitFor({ state: 'detached', timeout: 5000 });
+    assert(await page.evaluate(() => window.__prompted) === 1, 'the install prompt was not shown exactly once');
     // rename from the result card, typing into the name field (autocapture must not record it)
     await page.locator('.card').getByRole('button', { name: 'Change name' }).click();
     await page.locator('#pilot').fill(typed);
@@ -403,6 +494,16 @@ async function analyticsOn(mockLog) {
     await again.goto('/');
     await again.locator('.meta', { hasText: 'Daily #' }).first().waitFor({ timeout: 30000 });
     await again.waitForTimeout(2500); // PostHog sends in batches
+    // a visit from the reminder (calendar event or home-screen icon), then a move to another puzzle in the same page
+    const reminded = await ctx.newPage();
+    await reminded.goto('/?ref=reminder');
+    await reminded.locator('.meta', { hasText: 'Daily #' }).first().waitFor({ timeout: 30000 });
+    await reminded.evaluate(() => { history.pushState(null, '', '/?ref=reminder&voyage=1'); dispatchEvent(new Event('orbit:navigate')); });
+    await reminded.locator('.meta', { hasText: 'Voyage' }).first().waitFor({ timeout: 30000 });
+    // PostHog batches events; leaving the page sends what is queued (as for the first visit above)
+    await reminded.waitForTimeout(1000);
+    await reminded.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })));
+    await reminded.waitForTimeout(2500);
     readMock();
     // control: the events really went out, and the check can read them
     assert(toMock.length > 0 && events.length > 0, 'no event reached the analytics host at all, so the analytics checks prove nothing');
@@ -433,6 +534,16 @@ async function analyticsOn(mockLog) {
     assert(events.find((e) => e.event === 'name_set').properties.renamed === true, 'name_set does not say it was a rename of the generated name');
     const shared = events.filter((e) => e.event === 'result_shared');
     assert(shared.length === 1 && shared[0].properties.method === 'share', `a closed sheet and a double-tapped share sent ${shared.length} result_shared (${shared.map((e) => e.properties.method).join(', ')}), not one with method share`);
+  });
+
+  await r.check('analytics: reminder_added and a visit from a reminder are each sent once', async () => {
+    assert(played, 'needs the full visit');
+    const added = events.filter((e) => e.event === 'reminder_added').map((e) => e.properties.method).sort();
+    assert(added.join() === 'calendar,home_screen', `reminder_added was sent for [${added.join(', ')}], not once for calendar and once for home_screen`);
+    const visits = events.filter((e) => e.event === 'reminder_visit');
+    assert(visits.length === 1 && visits[0].properties.via === 'link', `reminder_visit was sent ${visits.length} times (${visits.map((e) => e.properties.via).join(', ')}), not once; pages seen: ${[...new Set(events.filter((e) => e.event === '$pageview').map((e) => new URL(e.properties.$current_url).search))].join(' ')}`);
+    assert((visits[0].properties.$current_url ?? '').includes('ref=reminder'), `reminder_visit came from ${visits[0].properties.$current_url}`);
+    assert((visits[0].properties.distinct_id ?? visits[0].distinct_id) === hashed(), 'reminder_visit is not identified by the hashed player id');
   });
 
   await r.check('analytics: a returning visit is recognised by the same hashed id', async () => {
@@ -495,6 +606,7 @@ async function main() {
   };
   try {
     await linkPreviews();
+    await reminderFiles();
     await dailyFlows();
     await archiveFlow();
     await voyageFlow();

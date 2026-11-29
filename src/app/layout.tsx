@@ -19,6 +19,9 @@ export const metadata: Metadata = {
   // each page address sets its own preview title and image (page.tsx, og/route.tsx)
   openGraph: { title: 'Orbit: a daily light-bending puzzle', description, url: SITE_URL, siteName: 'Orbit', type: 'website' },
   twitter: { card: 'summary_large_image', title: 'Orbit: a daily light-bending puzzle', description },
+  // added to the home screen (manifest.ts): the iPhone icon and title
+  icons: { apple: '/app-icon?size=180' },
+  appleWebApp: { capable: true, title: 'Orbit', statusBarStyle: 'black-translucent' },
 };
 export const viewport: Viewport = { themeColor: '#05060c', viewportFit: 'cover', width: 'device-width', initialScale: 1 };
 

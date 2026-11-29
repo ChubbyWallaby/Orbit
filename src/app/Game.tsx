@@ -6,6 +6,7 @@ import type { OrbitScene } from '@/game/scene';
 import type { TodayPayload, VoyageInfo, VoyagePayload } from '@/server/game';
 import type { Play, Streak } from '@/server/store';
 import { capture, initAnalytics } from './analytics';
+import Reminder, { listenForInstall, trackReminderVisit } from './Reminder';
 import Leaderboard from './Leaderboard';
 import MorePuzzles, { starText, type Mode } from './MorePuzzles';
 import { pidHeaders, savePid, storedPid } from './pid';
@@ -183,7 +184,7 @@ export default function Game() {
   const destroyed = useMemo(() => [...play.destroyed, ...practiceDestroyed], [play.destroyed, practiceDestroyed]);
 
   // analytics (does nothing unless NEXT_PUBLIC_POSTHOG_KEY is set)
-  useEffect(() => { initAnalytics(storedPid()); }, []);
+  useEffect(() => { initAnalytics(storedPid()); trackReminderVisit(); listenForInstall(); }, []);
 
   // create the 3D scene once
   useEffect(() => {
@@ -737,6 +738,7 @@ function ResultCard({ level, play, streak, practice, archive, name, onRename, on
           <button className="btn primary" onClick={share}>{label}</button>
           {archive ? <button className="btn" onClick={onMore}>Past days</button> : <button className="btn" onClick={onBoard}>Leaderboard</button>}
         </div>
+        {!archive && <Reminder streak={streak} won={won} />}
         {!archive && <button className="btn more-cta" onClick={onMore}>Want more? Play Voyage or past days</button>}
         {!practice && <button className="btn" onClick={onPractice}>Keep practising (doesn’t count)</button>}
         {!archive && <p>Next puzzle in <Countdown /></p>}
