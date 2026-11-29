@@ -18,15 +18,19 @@ Steps, in order (`scripts/verify/run.mjs`):
 | --- | --- |
 | type check (`tsc --noEmit`) | the TypeScript compiles with `strict` on |
 | lint (`eslint --max-warnings=0`) | Next.js and React lint rules pass, with no warnings |
-| unit tests (`vitest run`, `tests/game.test.ts`) | scoring, the puzzle calendar and share text; the level generator is deterministic and every day is solvable; the physics of each piece (black holes, repulsors, splitters, wormholes, mirrors, relays, twin stations, orbiting moons); the server game: names, generated names, unique names, the moon-clock, aiming and too-fast script checks, helpers, archive and Voyage rules, leaderboards, streaks, the player id cookie and header |
+| unit tests (`vitest run`, `tests/game.test.ts`, `tests/preview.test.ts`) | scoring, the puzzle calendar and share text; the level generator is deterministic and every day is solvable; the physics of each piece (black holes, repulsors, splitters, wormholes, mirrors, relays, twin stations, orbiting moons); the server game: names, generated names, unique names, the moon-clock, aiming and too-fast script checks, helpers, archive and Voyage rules, leaderboards, streaks, the player id cookie and header; which link preview each address gets, and that the preview code never reads a level |
 | production build, fake analytics key | the app builds with `NEXT_PUBLIC_POSTHOG_KEY` set (a fake key, with a local mock as the PostHog host). Kept in `.next-verify-analytics/` |
 | production build | `next build` succeeds as on Vercel, with no keys set. Kept in `.next/` |
-| browser checks (`scripts/verify/e2e.mjs`) | the flows below, in headless Chromium on a phone-sized screen, against `next start` of both builds |
+| browser checks (`scripts/verify/e2e.mjs`) | the link previews and the flows below, against `next start` of both builds; the flows in headless Chromium on a phone-sized screen |
 
 The browser checks run the production builds with every Redis, analytics, pixel and Vercel variable set to an empty string. They are blanked, not removed: Next.js fills in missing variables from `.env.local` and `.env`, so a removed one would come back with a developer's real credentials. As a safety check, both apps must print that they are using the in-memory store after their first request; if either does not (a Redis URL reached it), the run stops before any shot is fired. Every check starts as a brand-new visitor (fresh cookies and storage).
 
 | Browser check | Proves |
 | --- | --- |
+| link preview: today (`/` and `/?ref=share`) carries og:image and twitter:image for its own 1200x630 PNG | fetched as Facebook's crawler (`facebookexternalhit`), the page has `og:image` and `twitter:image` in its `<head>`, both the same `https://orbitpuzzle.com/og?mode=daily&day=<today>` image, and `twitter:card` is `summary_large_image`; a phone browser gets the same tags; that image, fetched from the local app, is a PNG of 1200x630 with a public `Cache-Control` of at least a day |
+| link preview: a past day (`?day=`) … | the same for `/?day=<yesterday>` and `/?ref=share&day=<yesterday>`, with `mode=archive&day=<yesterday>` |
+| link preview: a Voyage level (`?voyage=`) … | the same for `/?voyage=7` and `/?ref=share&voyage=7`, with `mode=voyage&level=7` |
+| link preview: puzzles that are not out yet, or do not exist, get no image | `/og` answers 404 for a day after tomorrow, a day before launch, level 0 and an unknown mode; a page opened with a future `?day=` previews today |
 | new visitor fires a shot with no name and gets a generated pilot name | the home page loads today's puzzle with no name form in the way; turning the mirror and pressing Fire is accepted by `/api/shot`; the answer carries a generated name like `Nova 4821`; the page keeps a player id |
 | a finished game appears on the day leaderboard | playing all three shots (misses) finishes the game and opens the result card; the card's Leaderboard button opens the board, and the Today tab shows the pilot's own row with their generated name; `/api/leaderboard?scope=day` agrees |
 | the pilot name can be changed from the result card | Your result → Change name → Save name saves the new name; the day board shows it and the result card says "On the leaderboard as …" |
@@ -70,7 +74,8 @@ It never fires a shot, helper or name, so it never writes to the leaderboard. Th
 - **Helpers, practice mode and the Mirror satellite in the browser** (unit tests only).
 - **Redis.** Locally the in-memory store stands in for Upstash; `RedisStore` is exercised only by the live checks, which read and never write.
 - **Real PostHog and the Meta Pixel.** PostHog is a local mock (which events arrive and what they carry, not PostHog's processing). The Meta Pixel is not loaded in any check (its id is not set), so only "nothing external without keys" is checked for it.
-- **Cron** (`/api/cron`), **iframe embedding** (only the cookie attributes, live), **link previews** and **orbiting moons in the browser** (Voyage level 1 has none; the moon clock is unit tested).
+- **How each app draws a link preview.** The tags and the image are checked; how Facebook, X or WhatsApp crop and cache them is not. The image's look is not compared to a reference.
+- **Cron** (`/api/cron`), **iframe embedding** (only the cookie attributes, live) and **orbiting moons in the browser** (Voyage level 1 has none; the moon clock is unit tested).
 - **The Voyage too-fast check for a brand-new visitor.** Found while proving the checks: `GET /api/voyage` gives no player id to a visitor who has none, so the server never notes when they opened the level, and their first Voyage win is only checked for aiming, not for time. The browser check therefore cannot show the 10 s rule working for a new visitor (the unit tests cover it for a known player). Left as is, since the anti-cheat code is out of scope here.
 - **A new visitor in production, by default.** Without `LIVE_NEW_VISITOR=1` the live checks do not prove that a new visitor gets a player id and a third-party-safe cookie in production; the unit tests cover the cookie attributes and the local browser checks cover new visitors.
 - **Live writes.** By design, `verify:live` cannot tell whether shots or names work in production; that is what `verify` checks before the merge.
