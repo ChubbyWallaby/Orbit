@@ -41,13 +41,40 @@ export function puzzleNumber(day: string): number {
   return Math.round(ms / 86400000) + 1;
 }
 
+// ---- the weekly challenge ----
+// A harder puzzle that comes out every Saturday at 00:00 UTC and stays up for the week. Weekly #1 is
+// the week that started on Saturday 28 November 2026.
+export const WEEKLY_LAUNCH = '2026-11-28';
+/** One shot fewer than the daily puzzle. */
+export const WEEKLY_SHOTS = 2;
+
+/** The Saturday (UTC) on or before `day`: the day the week's challenge came out. */
+export function weekStart(day: string): string {
+  const d = new Date(day + 'T00:00:00Z');
+  const back = (d.getUTCDay() + 1) % 7; // Saturday 0, Sunday 1, ..., Friday 6
+  return new Date(d.getTime() - back * 86400000).toISOString().slice(0, 10);
+}
+/** The weekly challenge number of the week starting `start` (a Saturday). */
+export function weeklyNumber(start: string): number {
+  return Math.round((Date.parse(start + 'T00:00:00Z') - Date.parse(WEEKLY_LAUNCH + 'T00:00:00Z')) / (7 * 86400000)) + 1;
+}
+/** What the game stores a week's plays under, in place of a day. */
+export const weeklyKey = (start: string) => `week-${start}`;
+/** The start (a Saturday) of the week a weekly key names, or null for anything else. */
+export function weekOfKey(key: string): string | null {
+  const m = /^week-(\d{4}-\d{2}-\d{2})$/.exec(key);
+  return m && weekStart(m[1]) === m[1] ? m[1] : null;
+}
+/** How many shots a puzzle gives: two on the weekly challenge, three everywhere else. */
+export const shotsFor = (level: { weekly?: number }) => (level.weekly ? WEEKLY_SHOTS : MAX_SHOTS);
+
 export function msUntilNextPuzzle(now = new Date()): number {
   const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
   return next - now.getTime();
 }
 
-/** What a shared result links to: today's puzzle, a past day, or a Voyage level. */
-export type ShareTarget = { kind: 'daily' } | { kind: 'archive'; day: string } | { kind: 'voyage'; n: number };
+/** What a shared result links to: today's puzzle, a past day, a Voyage level or the weekly challenge. */
+export type ShareTarget = { kind: 'daily' } | { kind: 'archive'; day: string } | { kind: 'voyage'; n: number } | { kind: 'weekly'; n: number };
 
 /**
  * The link in a shared result, tagged `ref=share` so visits from shared results can be counted.
@@ -57,6 +84,7 @@ export function shareUrl(target: ShareTarget): string {
   const q = new URLSearchParams({ ref: 'share' });
   if (target.kind === 'archive') q.set('day', target.day);
   if (target.kind === 'voyage') q.set('voyage', String(target.n));
+  if (target.kind === 'weekly') q.set('week', String(target.n));
   return `${SITE_URL}/?${q}`;
 }
 
@@ -75,6 +103,18 @@ export function shareText(opts: { number: number; shots: string[]; score: number
     ...(!opts.archive && opts.streak && opts.streak > 1 ? [`🔥 ${opts.streak}-day streak`] : []),
     // so anyone who sees a result can click through and play the same puzzle
     shareUrl(opts.archive && opts.day ? { kind: 'archive', day: opts.day } : { kind: 'daily' }),
+  ].join('\n');
+}
+
+/** Share text for the weekly challenge: two squares, as it has two shots, and a link to this week's. */
+export function weeklyShareText(opts: { number: number; shots: string[]; score: number; helpers: HelperId[] }): string {
+  const squares = opts.shots.map((r) => (r === 'hit' ? '🟩' : '🟥')).join('') + '⬛'.repeat(Math.max(0, WEEKLY_SHOTS - opts.shots.length));
+  const helperIcons = opts.helpers.map((h) => ({ scanner: '📡', satellite: '🛰️', energized: '💥', ghost: '👻' })[h]).join('');
+  return [
+    `ORBIT Weekly #${opts.number} 🌌`,
+    `${squares}  ${opts.shots.includes('hit') ? opts.score + ' pts' : 'beacon dark'}`,
+    helperIcons ? `helpers ${helperIcons}` : 'no helpers',
+    shareUrl({ kind: 'weekly', n: opts.number }),
   ].join('\n');
 }
 

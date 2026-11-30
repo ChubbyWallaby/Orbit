@@ -4,10 +4,10 @@ import type { BoardEntry } from '@/server/store';
 import { capture } from './analytics';
 import { pidHeaders } from './pid';
 
-type Scope = 'all' | 'day' | 'voyage';
+type Scope = 'all' | 'day' | 'week' | 'voyage';
 type Board = { scope: Scope; top: BoardEntry[]; around: BoardEntry[]; me: BoardEntry | null; players: number };
 
-export default function Leaderboard({ onClose, puzzleNumber, initial = 'all', onJoin }: { onClose: () => void; puzzleNumber?: number; initial?: Scope; onJoin?: () => void }) {
+export default function Leaderboard({ onClose, puzzleNumber, weekNumber, initial = 'all', onJoin }: { onClose: () => void; puzzleNumber?: number; weekNumber?: number; initial?: Scope; onJoin?: () => void }) {
   const [scope, setScope] = useState<Scope>(initial);
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -42,15 +42,17 @@ export default function Leaderboard({ onClose, puzzleNumber, initial = 'all', on
         <div className="tabs" role="tablist">
           <button role="tab" aria-selected={scope === 'all'} onClick={() => pick('all')}>All time</button>
           <button role="tab" aria-selected={scope === 'day'} onClick={() => pick('day')}>Today{puzzleNumber ? ` · #${puzzleNumber}` : ''}</button>
+          <button role="tab" aria-selected={scope === 'week'} onClick={() => pick('week')}>This week{weekNumber ? ` · W${weekNumber}` : ''}</button>
           <button role="tab" aria-selected={scope === 'voyage'} onClick={() => pick('voyage')}>Voyage</button>
         </div>
         <p>
-          {scope === 'all' ? 'Points added up over every daily puzzle played.' : scope === 'voyage' ? 'Stars earned in Voyage, best run per level. Ties go to more levels cleared.' : 'Scores for today’s puzzle. Resets at midnight UTC.'}
+          {scope === 'all' ? 'Points added up over every daily puzzle played.' : scope === 'voyage' ? 'Stars earned in Voyage, best run per level. Ties go to more levels cleared.'
+            : scope === 'week' ? 'Scores for this week’s challenge. A new one comes out every Saturday at midnight UTC.' : 'Scores for today’s puzzle. Resets at midnight UTC.'}
           {board ? ` ${board.players} ${board.players === 1 ? 'pilot' : 'pilots'}.` : ''}
         </p>
         <div className="table-wrap">
           {error ? <p className="err">{error}</p> : !board ? <p className="empty">Loading…</p> : board.top.length === 0 ? (
-            <p className="empty">{scope === 'voyage' ? 'No stars yet. Clear a Voyage level to be the first.' : 'No scores yet. Finish today’s puzzle to be the first.'}</p>
+            <p className="empty">{scope === 'voyage' ? 'No stars yet. Clear a Voyage level to be the first.' : scope === 'week' ? 'No scores yet. Finish this week’s challenge to be the first.' : 'No scores yet. Finish today’s puzzle to be the first.'}</p>
           ) : (
             <table>
               <thead>{scope === 'voyage'

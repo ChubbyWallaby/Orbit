@@ -14,7 +14,7 @@ export const pixelPageView = () => fbq('track', 'PageView');
 
 // counted once per browser: the conversion is a new player finishing their first puzzle
 const FIRST_PUZZLE_KEY = 'orbit:pixel:first-puzzle';
-export function pixelFirstPuzzleFinished(mode: 'daily' | 'archive' | 'voyage') {
+export function pixelFirstPuzzleFinished(mode: 'daily' | 'archive' | 'voyage' | 'weekly') {
   if (!PIXEL_ID) return;
   try {
     if (localStorage.getItem(FIRST_PUZZLE_KEY)) return;

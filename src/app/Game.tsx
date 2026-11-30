@@ -1,7 +1,7 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { constrainMoon, previewLimit, trace, orbitClock, withDestroyed, SATELLITE_RADIUS, type Level, type Placement, type TraceResult, type Vec } from '@/game/engine';
-import { HELPER_ORDER, HELPERS, MAX_SHOTS, msUntilNextPuzzle, scoreFor, shareText, shareUrl, voyageShareText, missText, type HelperId } from '@/game/rules';
+import { HELPER_ORDER, HELPERS, MAX_SHOTS, WEEKLY_SHOTS, msUntilNextPuzzle, scoreFor, shareText, shareUrl, shotsFor, voyageShareText, weeklyShareText, weekStart, weeklyNumber, missText, type HelperId } from '@/game/rules';
 import type { OrbitScene } from '@/game/scene';
 import type { TodayPayload, VoyageInfo, VoyagePayload } from '@/server/game';
 import type { Play, Streak } from '@/server/store';
@@ -52,13 +52,18 @@ function loadPlacement(level: Level): Placement {
 const START_TEXT = 'Drag the moon into the beam. Turn its mirror. Light the beacon.';
 
 /**
- * The page address says what is being played: today (/), a past day (?day=2026-11-12) or Voyage (?voyage=12).
+ * The page address says what is being played: today (/), a past day (?day=2026-11-12), Voyage (?voyage=12)
+ * or this week's challenge (?week=3; any number opens this week's).
  * Other parameters, such as ref=share on a shared result's link, are ignored here and kept in the address.
  */
 function modeFromSearch(search: string): Mode {
   const q = new URLSearchParams(search);
   const day = q.get('day');
   if (day && /^\d{4}-\d{2}-\d{2}$/.test(day)) return { kind: 'archive', day };
+  if (q.has('week')) {
+    const n = Number(q.get('week'));
+    return { kind: 'weekly', n: Number.isInteger(n) && n >= 1 ? n : undefined };
+  }
   if (q.has('voyage')) {
     const n = Number(q.get('voyage'));
     return { kind: 'voyage', n: Number.isInteger(n) && n >= 1 ? n : undefined };
@@ -67,13 +72,15 @@ function modeFromSearch(search: string): Mode {
 }
 function urlFor(mode: Mode): string {
   const q = new URLSearchParams(location.search);
-  q.delete('day'); q.delete('voyage');
+  q.delete('day'); q.delete('voyage'); q.delete('week');
   if (mode.kind === 'archive') q.set('day', mode.day);
+  if (mode.kind === 'weekly') q.set('week', String(mode.n ?? ''));
   if (mode.kind === 'voyage') q.set('voyage', String(mode.n ?? ''));
   const qs = q.toString();
   return location.pathname + (qs ? `?${qs}` : '') + location.hash;
 }
-const modeKey = (m: Mode) => (m.kind === 'archive' ? `day:${m.day}` : m.kind === 'voyage' ? `voyage:${m.n ?? ''}` : 'daily');
+// only this week's challenge can be played, whatever number the address has
+const modeKey = (m: Mode) => (m.kind === 'archive' ? `day:${m.day}` : m.kind === 'voyage' ? `voyage:${m.n ?? ''}` : m.kind);
 // the address changes on back/forward (popstate) and when the game moves to another puzzle (NAVIGATE)
 const NAVIGATE = 'orbit:navigate';
 function subscribeUrl(cb: () => void) {
@@ -175,7 +182,12 @@ export default function Game() {
   const isVoyage = mode?.kind === 'voyage';
   const archiveDay = mode?.kind === 'archive' ? mode.day : undefined;
   const ranked = mode?.kind === 'daily';
+  const weekly = mode?.kind === 'weekly';
+  /** What the server is told to play instead of today: a past day, or `week` for this week's challenge. */
+  const dayParam = archiveDay ?? (weekly ? 'week' : undefined);
+  const modeName = isVoyage ? 'voyage' : archiveDay ? 'archive' : weekly ? 'weekly' : 'daily';
   const level = data?.level ?? null;
+  const maxShots = level ? shotsFor(level) : MAX_SHOTS;
   const finished = play.status !== 'playing';
   const canAim = !finished || practice;
   const helpers = play.helpers;
@@ -258,16 +270,21 @@ export default function Game() {
       });
       load(mode.n).catch((e) => live && setLoadError(e.message));
     } else {
-      const day = mode.kind === 'archive' ? mode.day : undefined;
+      const day = mode.kind === 'archive' ? mode.day : mode.kind === 'weekly' ? 'week' : undefined;
       api<TodayPayload & { pid?: string }>(`/api/today${day ? `?day=${day}` : ''}`).then((d) => {
         if (!live) return;
         savePid(d.pid);
         clockOffset.current = d.now - Date.now();
         setVoy(null);
         setName(d.me.name); setStreak(d.me.streak);
-        show(d.level, d.me.play, pieceIntro(d.level, d.archive ? 'This day:' : 'Today:'));
+        const wk = d.level.weekly;
+        show(d.level, d.me.play, wk ? `Weekly #${wk}: two shots, a smaller beacon. ${pieceIntro(d.level, 'This week:') ?? START_TEXT}` : pieceIntro(d.level, d.archive ? 'This day:' : 'Today:'));
         setData(d);
-        if (d.me.play.status !== 'playing') {
+        // the address names this week's number, so a shared link says which week it was
+        if (wk && mode.kind === 'weekly' && mode.n !== wk) { history.replaceState(null, '', urlFor({ kind: 'weekly', n: wk })); dispatchEvent(new Event(NAVIGATE)); }
+        if (d.me.play.status !== 'playing' && wk) {
+          setStatus(d.me.play.status === 'won' ? { text: `You lit this week’s beacon for ${d.me.play.score} points.`, kind: 'good' } : { text: 'The beacon stayed dark this week. A new challenge comes out on Saturday.', kind: 'bad' });
+        } else if (d.me.play.status !== 'playing') {
           setStatus(d.archive
             ? (d.me.play.status === 'won' ? { text: `You lit this beacon for ${d.me.play.score} points.`, kind: 'good' } : { text: 'The beacon stayed dark on this day.', kind: 'bad' })
             : d.me.play.status === 'won' ? { text: `You lit today’s beacon for ${d.me.play.score} points.`, kind: 'good' } : { text: 'The beacon stayed dark today. A new puzzle unlocks at midnight UTC.', kind: 'bad' });
@@ -342,7 +359,7 @@ export default function Game() {
     const shot: Placement = level.orbitPeriod ? { ...placement, t } : placement;
     setHeldT(t); s?.holdOrbits(t);
     try {
-      const res = await api<{ result: TraceResult['result']; hitName: string | null; destroyed: number[]; score: number; status: Play['status']; play: Play; streak: Streak; pid: string; name: string | null }>('/api/shot', { placement: shot, moves: moves.current, slow: s?.slowOrbits ?? false, ...(archiveDay ? { day: archiveDay } : {}) });
+      const res = await api<{ result: TraceResult['result']; hitName: string | null; destroyed: number[]; score: number; status: Play['status']; play: Play; streak: Streak; pid: string; name: string | null }>('/api/shot', { placement: shot, moves: moves.current, slow: s?.slowOrbits ?? false, ...(dayParam ? { day: dayParam } : {}) });
       savePid(res.pid);
       // a new pilot gets a generated name with their first shot today; they can change it afterwards
       if (res.name) setName(res.name);
@@ -351,19 +368,19 @@ export default function Game() {
       beamFor.current = placement;
       setPlay(res.play);
       setStreak(res.streak);
-      const left = MAX_SHOTS - res.play.shots.length;
+      const left = shotsFor(level) - res.play.shots.length;
       const tail = left ? ` ${left} ${left === 1 ? 'shot' : 'shots'} left.` : '';
       if (res.result === 'hit') setStatus({ text: `Beacon lit! +${res.score} points.`, kind: 'good' });
       // with a beam splitter, one beam can destroy an asteroid while the other goes elsewhere
       else if (res.destroyed.length) setStatus({ text: `Asteroid destroyed! The way is clearer for your next shot.${tail}`, kind: 'bad' });
       else setStatus({ text: `${missText(level, { ...res, rays: traced.rays })}${tail}`, kind: 'bad' });
-      const shotProps = { mode: archiveDay ? 'archive' : 'daily', number: level.number, attempt: res.play.shots.length, result: res.result, helpers: res.play.helpers.length };
+      const shotProps = { mode: modeName, number: level.number, attempt: res.play.shots.length, result: res.result, helpers: res.play.helpers.length };
       if (shotProps.attempt === 1) capture('first_shot', shotProps);
       capture('shot', shotProps);
       if (res.status !== 'playing') {
         capture('puzzle_finished', { mode: shotProps.mode, number: level.number, result: res.status, attempts: shotProps.attempt, score: res.score, helpers: shotProps.helpers, time_taken_s: Math.round((Date.now() - viewedAt.current) / 1000) });
-        pixelFirstPuzzleFinished(archiveDay ? 'archive' : 'daily');
-        if (res.status === 'lost') setStatus({ text: archiveDay ? 'Out of shots. The beacon stays dark on this day.' : 'Out of shots. The beacon stays dark today.', kind: 'bad' });
+        pixelFirstPuzzleFinished(archiveDay ? 'archive' : weekly ? 'weekly' : 'daily');
+        if (res.status === 'lost') setStatus({ text: archiveDay ? 'Out of shots. The beacon stays dark on this day.' : weekly ? 'Out of shots. The beacon stays dark this week.' : 'Out of shots. The beacon stays dark today.', kind: 'bad' });
         setTimeout(() => setResultOpen(true), 900);
       }
     } catch (e) {
@@ -373,7 +390,7 @@ export default function Game() {
     } finally {
       setBusy(false);
     }
-  }, [level, placement, busy, finished, loading, energized, destroyed, archiveDay]);
+  }, [level, placement, busy, finished, loading, energized, destroyed, archiveDay, weekly, dayParam, modeName]);
 
   // Voyage shots are checked on the server, which keeps the stars and opens the next level
   const voyageFire = async () => {
@@ -443,7 +460,7 @@ export default function Game() {
   };
 
   const startPractice = () => {
-    capture('practice_started', { mode: archiveDay ? 'archive' : 'daily' });
+    capture('practice_started', { mode: modeName });
     setResultOpen(false);
     setPractice(true);
     setStatus({ text: 'Practice mode: fire as often as you like. These shots don’t count toward the leaderboard.' });
@@ -460,11 +477,11 @@ export default function Game() {
     if (confirming !== id) { setConfirming(id); return; }
     setConfirming(null);
     try {
-      const r = await api<{ helpers: HelperId[]; pid: string; name: string | null }>('/api/helper', { helper: id, ...(archiveDay ? { day: archiveDay } : {}) });
+      const r = await api<{ helpers: HelperId[]; pid: string; name: string | null }>('/api/helper', { helper: id, ...(dayParam ? { day: dayParam } : {}) });
       savePid(r.pid);
       if (r.name) setName(r.name);
       setPlay((p) => ({ ...p, helpers: r.helpers }));
-      capture('helper_used', { helper: id, mode: archiveDay ? 'archive' : 'daily' });
+      capture('helper_used', { helper: id, mode: modeName });
       setHelpersOpen(false);
       if (id === 'satellite') {
         const pos = constrainMoon(level, { x: placement.moon.x + 6, z: placement.moon.z }, SATELLITE_RADIUS);
@@ -475,7 +492,9 @@ export default function Game() {
     } catch (e) { setStatus({ text: (e as Error).message, kind: 'bad' }); }
   };
 
-  const nextScore = scoreFor(Math.min(play.shots.length + 1, MAX_SHOTS), helpers);
+  const nextScore = scoreFor(Math.min(play.shots.length + 1, maxShots), helpers);
+  // this week's challenge, offered next to today's puzzle (the week of today's date)
+  const thisWeek = level && ranked ? weeklyNumber(weekStart(level.day)) : null;
 
   if (loadError) return <div className="nogl">{loadError}</div>;
   return (
@@ -486,22 +505,27 @@ export default function Game() {
       <header className="hud top">
         <div className="brand">
           <h1 className="wordmark">ORB<span>I</span>T</h1>
-          {level && todaysPieces(level).length > 0 && <div className="meta piece">{todaysPieces(level).map((p) => p.label).join(' + ')}</div>}
+          {level && todaysPieces(level).length > 0 && <div className="meta piece wrap">{todaysPieces(level).map((p) => p.label).join(' + ')}</div>}
           {level && conditions(level) && <div className="meta wrap">{conditions(level)}</div>}
-          <div className={`meta ${isVoyage || archiveDay ? 'mode' : ''}`}>
+          <div className={`meta ${isVoyage || archiveDay || weekly ? 'mode' : ''}`}>
             {!level || loading ? 'Loading the puzzle…'
               : isVoyage && voy ? `Voyage · Level ${voy.n} · ${voy.info.chapter}${voy.stars[voy.n] ? ` · best ${starText(voy.stars[voy.n])}` : ''}`
               : archiveDay ? `Archive · Daily #${level.number} · ${dateText(level.day)}`
+              : level.weekly ? `Weekly #${level.number} · week of ${dateText(level.day.slice(5))}`
               : `Daily #${level.number} · ${dateText(level.day)}`}
           </div>
+          {/* this week's challenge, offered under today's puzzle (the chip row on the right is full on phones) */}
+          {thisWeek && !loading && <button className="meta mode meta-link" onClick={() => go({ kind: 'weekly' })}>Weekly #{thisWeek} challenge →</button>}
+          {/* back to today from a past day or the weekly challenge (a third chip would push the chips under the helpers on phones) */}
+          {(archiveDay || weekly) && !loading && <button className="meta meta-link" onClick={() => go({ kind: 'daily' })}>← Today’s puzzle</button>}
         </div>
         <div className="right">
-          <div className="pips" aria-label={`${MAX_SHOTS - play.shots.length} shots left`}>
-            {Array.from({ length: MAX_SHOTS }, (_, i) => <span key={i} className={`pip ${play.shots[i] === 'hit' ? 'won' : play.shots[i] ? 'used' : ''}`} />)}
+          <div className="pips" aria-label={`${maxShots - play.shots.length} shots left`}>
+            {Array.from({ length: maxShots }, (_, i) => <span key={i} className={`pip ${play.shots[i] === 'hit' ? 'won' : play.shots[i] ? 'used' : ''}`} />)}
           </div>
           <div className="row" style={{ gap: 6, justifyContent: 'flex-end' }}>
             {ranked && streak.current > 0 && <span className="chip streak" title={`Best streak: ${streak.best}`}>Streak {streak.current}</span>}
-            {mode && !ranked && <button className="chip" onClick={() => go({ kind: 'daily' })}>Today</button>}
+            {isVoyage && <button className="chip" onClick={() => go({ kind: 'daily' })}>Today</button>}
             <button className="chip more-chip" onClick={() => setMoreOpen(isVoyage ? 'voyage' : archiveDay ? 'archive' : 'voyage')}>More puzzles</button>
             <button className="chip" onClick={() => setBoardOpen(true)}>Leaderboard</button>
           </div>
@@ -569,7 +593,7 @@ export default function Game() {
                 )
               ) : finished && practice ? (
                 <>
-                  <div className="potential"><b>Practice</b> · shots don’t count. {archiveDay ? 'This day' : 'Today'}: {play.status === 'won' ? `${play.score} pts` : 'no points'}</div>
+                  <div className="potential"><b>Practice</b> · shots don’t count. {archiveDay ? 'This day' : weekly ? 'This week' : 'Today'}: {play.status === 'won' ? `${play.score} pts` : 'no points'}</div>
                   <button className="btn" disabled={busy} onClick={resetMoon}>Reset moon</button>
                   <button className="btn" disabled={busy} onClick={() => setResultOpen(true)}>Your result</button>
                   <button className="btn fire" disabled={busy} onClick={practiceFire}>Practice shot</button>
@@ -578,6 +602,7 @@ export default function Game() {
                 <>
                   {archiveDay
                     ? <div className="potential">{play.status === 'won' ? <>This day: <b>{play.score} pts</b></> : 'No points on this day.'} Archive games don’t count for the leaderboard.</div>
+                    : weekly ? <div className="potential">{play.status === 'won' ? <>This week: <b>{play.score} pts</b></> : 'No points this week.'} A new challenge comes out on Saturday.</div>
                     : <div className="potential">{play.status === 'won' ? <>Today: <b>{play.score} pts</b></> : 'No points today.'} Next puzzle in <Countdown /></div>}
                   <button className="btn" onClick={() => setResultOpen(true)}>Your result</button>
                   <button className="btn" onClick={startPractice}>Practise</button>
@@ -585,7 +610,7 @@ export default function Game() {
                 </>
               ) : (
                 <>
-                  <div className="potential">A hit now scores <b>{nextScore} pts</b>{helpers.length ? ` (helpers −${helpers.reduce((s, h) => s + HELPERS[h].cost, 0)})` : ''}{archiveDay ? ' · archive, not ranked' : ''}</div>
+                  <div className="potential">A hit now scores <b>{nextScore} pts</b>{helpers.length ? ` (helpers −${helpers.reduce((s, h) => s + HELPERS[h].cost, 0)})` : ''}{archiveDay ? ' · archive, not ranked' : weekly ? ` · ${WEEKLY_SHOTS} shots this week` : ''}</div>
                   <button className="btn" disabled={busy} onClick={resetMoon}>Reset moon</button>
                   <button className="btn fire" disabled={busy || loading} onClick={fire}>Fire</button>
                 </>
@@ -599,7 +624,7 @@ export default function Game() {
         <NameDialog
           voyage={isVoyage}
           initial={name ?? ''}
-          onDone={(n) => { capture('name_set', { mode: isVoyage ? 'voyage' : archiveDay ? 'archive' : 'daily', renamed: !!name }); setName(n); setNameOpen(false); }}
+          onDone={(n) => { capture('name_set', { mode: modeName, renamed: !!name }); setName(n); setNameOpen(false); }}
           onSkip={() => setNameOpen(false)}
         />
       )}
@@ -607,8 +632,10 @@ export default function Game() {
         <VoyageResult n={voy.n} stars={play.score} total={Object.values(voy.stars).reduce((a, b) => a + b, 0)} named={!!name}
           onJoin={() => { setResultOpen(false); setNameOpen(true); }} onBoard={() => { setResultOpen(false); setBoardOpen(true); }} onNext={() => go({ kind: 'voyage', n: voy.n + 1 })} onReplay={retryVoyage} onLevels={() => { setResultOpen(false); setMoreOpen('voyage'); }} onClose={() => setResultOpen(false)} />
       )}
-      {resultOpen && level && !isVoyage && <ResultCard level={level} play={play} streak={streak} practice={practice} archive={!!archiveDay} name={name} onRename={() => { setResultOpen(false); setNameOpen(true); }} onPractice={startPractice} onMore={() => { setResultOpen(false); setMoreOpen(archiveDay ? 'archive' : 'voyage'); }} onClose={() => setResultOpen(false)} onBoard={() => { setResultOpen(false); setBoardOpen(true); }} />}
-      {boardOpen && <Leaderboard puzzleNumber={ranked ? level?.number ?? 1 : undefined} initial={isVoyage ? 'voyage' : 'all'}
+      {resultOpen && level && weekly && <WeeklyResult level={level} play={play} practice={practice} name={name} onRename={() => { setResultOpen(false); setNameOpen(true); }} onPractice={startPractice}
+        onToday={() => go({ kind: 'daily' })} onClose={() => setResultOpen(false)} onBoard={() => { setResultOpen(false); setBoardOpen(true); }} />}
+      {resultOpen && level && !isVoyage && !weekly && <ResultCard level={level} play={play} streak={streak} practice={practice} archive={!!archiveDay} name={name} onRename={() => { setResultOpen(false); setNameOpen(true); }} onPractice={startPractice} onMore={() => { setResultOpen(false); setMoreOpen(archiveDay ? 'archive' : 'voyage'); }} onClose={() => setResultOpen(false)} onBoard={() => { setResultOpen(false); setBoardOpen(true); }} />}
+      {boardOpen && <Leaderboard puzzleNumber={ranked ? level?.number ?? 1 : undefined} weekNumber={level?.weekly ?? thisWeek ?? undefined} initial={isVoyage ? 'voyage' : weekly ? 'week' : 'all'}
         onJoin={name ? undefined : () => { setBoardOpen(false); setNameOpen(true); }} onClose={() => setBoardOpen(false)} />}
       {moreOpen && mode && <MorePuzzles initial={moreOpen} mode={mode} onGo={go} onClose={() => setMoreOpen(null)} />}
     </>
@@ -742,6 +769,49 @@ function ResultCard({ level, play, streak, practice, archive, name, onRename, on
         {!archive && <button className="btn more-cta" onClick={onMore}>Want more? Play Voyage or past days</button>}
         {!practice && <button className="btn" onClick={onPractice}>Keep practising (doesn’t count)</button>}
         {!archive && <p>Next puzzle in <Countdown /></p>}
+      </div>
+    </div>
+  );
+}
+
+/** The weekly challenge's result: its own board and share text, no streak (it is not a daily puzzle). */
+function WeeklyResult({ level, play, practice, name, onRename, onPractice, onToday, onClose, onBoard }: { level: Level; play: Play; practice: boolean; name: string | null; onRename: () => void; onPractice: () => void; onToday: () => void; onClose: () => void; onBoard: () => void }) {
+  const text = weeklyShareText({ number: level.number, shots: play.shots, score: play.score, helpers: play.helpers });
+  const shareRef = useRef<HTMLDivElement>(null);
+  const { label, share } = useShareButton(text, shareUrl({ kind: 'weekly', n: level.number }),
+    (method) => capture('result_shared', { mode: 'weekly', number: level.number, result: play.status, method }),
+    () => {
+      const r = document.createRange(); r.selectNodeContents(shareRef.current!); const s = getSelection()!; s.removeAllRanges(); s.addRange(r);
+      return 'Press Ctrl+C';
+    });
+  const [rank, setRank] = useState<{ week: number | null; players: number } | null>(null);
+  useEffect(() => {
+    api<{ me: { rank: number } | null; players: number }>('/api/leaderboard?scope=week')
+      .then((w) => setRank({ week: w.me?.rank ?? null, players: w.players }), () => setRank(null));
+  }, []);
+  const won = play.status === 'won';
+  return (
+    <div className="overlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className={`card ${won ? 'win' : ''}`} role="dialog" aria-labelledby="resTitle">
+        <h2 id="resTitle">{won ? 'Beacon lit' : 'Beacon dark'} · Weekly #{level.number}</h2>
+        {won ? <div className="big">{play.score}<small>pts</small></div> : <p>Both shots missed. The game still counts on this week’s leaderboard, and a new challenge comes out on Saturday.</p>}
+        <div className="facts">
+          <span><b>{play.shots.length}/{WEEKLY_SHOTS}</b>shots</span>
+          <span><b>{rank?.week ? `#${rank.week}` : '–'}</b>this week{rank ? ` of ${rank.players}` : ''}</span>
+        </div>
+        {name && (
+          <div className="row">
+            <p style={{ flex: 1 }}>On the leaderboard as <b>{name}</b>.</p>
+            <button className="btn" onClick={onRename}>Change name</button>
+          </div>
+        )}
+        <div className="share" ref={shareRef}>{text}</div>
+        <div className="row">
+          <button className="btn primary" onClick={share}>{label}</button>
+          <button className="btn" onClick={onBoard}>Leaderboard</button>
+        </div>
+        <button className="btn more-cta" onClick={onToday}>Play today’s puzzle</button>
+        {!practice && <button className="btn" onClick={onPractice}>Keep practising (doesn’t count)</button>}
       </div>
     </div>
   );

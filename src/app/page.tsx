@@ -8,7 +8,7 @@ import Game from './Game';
 type Props = { searchParams: Promise<{ [key: string]: string | string[] | undefined }> };
 
 /**
- * Link previews per address: today's puzzle (/), a past day (?day=) or a Voyage level (?voyage=)
+ * Link previews per address: today's puzzle (/), a past day (?day=), a Voyage level (?voyage=) or the weekly challenge (?week=)
  * each get their own title and image (src/app/og/route.tsx). Nothing about the board is shown.
  */
 export async function generateMetadata({ searchParams }: Props): Promise<Metadata> {

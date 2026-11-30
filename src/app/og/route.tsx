@@ -1,5 +1,6 @@
 // The link-preview image (Open Graph and Twitter card) for one puzzle, 1200x630 PNG.
 //   /og?mode=daily&day=2026-11-29   /og?mode=archive&day=2026-11-12   /og?mode=voyage&level=7
+//   /og?mode=weekly&week=2026-11-28 (the Saturday the week started)
 // page.tsx points each page address at the right one. It shows the puzzle's number and date (or the
 // Voyage level) over a fixed decoration: nothing is read from the level, so no board, target or answer.
 import { ImageResponse } from 'next/og';

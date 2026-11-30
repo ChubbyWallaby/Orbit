@@ -5,7 +5,7 @@
 // The server passes a secret (ORBIT_SEED_SECRET) that is mixed into every random stream, so only it
 // can build a day's board. Without a secret the output is the same as before, which keeps tests stable.
 import { constrainMoon, trace, MOON_MIRROR_OFFSET, type Body, type FixedMirror, type Level, type Placement, type Rock, type Splitter, type Vec, type Wormhole } from './engine';
-import { puzzleNumber } from './rules';
+import { puzzleNumber, weeklyKey, weeklyNumber } from './rules';
 
 /** `solvable` lists the laser stations (0 = main) that the solver could get to the beacon. */
 export type Generated = { level: Level; solution: Placement; solutions: number; attempts: number; solvable?: number[] };
@@ -70,7 +70,11 @@ const placementOrder = (fs: Feature[]) => {
  * Extra settings for Voyage levels; daily levels use none, so they are unchanged. `secret` is the
  * server's seed secret, mixed into every random stream (daily levels only: Voyage levels are public).
  */
-export type Tuning = { mirror?: [number, number]; orbits?: boolean; secret?: string };
+export type Tuning = {
+  mirror?: [number, number]; orbits?: boolean; secret?: string;
+  /** The weekly challenge: a smaller beacon (the daily one is 1.5) and this many planets besides the giant. */
+  targetR?: number; planets?: number;
+};
 
 function buildCandidate(day: string, attempt: number, features: Feature[], tuning: Tuning = {}): Level {
   const r = rng(hash(`${seedKey(day, tuning.secret)}#${attempt}`));
@@ -85,7 +89,7 @@ function buildCandidate(day: string, attempt: number, features: Feature[], tunin
   emitter.dir = round(toGiant - side * between(0.2, 0.45), 4);
 
   const bodies: Body[] = [giant];
-  const target = { x: round(between(12, 17)), z: round(between(-12, 12)), r: 1.5 };
+  const target = { x: round(between(12, 17)), z: round(between(-12, 12)), r: tuning.targetR ?? 1.5 };
   const splitters: Splitter[] = [];
   const wormholes: Wormhole[] = [];
 
@@ -118,7 +122,7 @@ function buildCandidate(day: string, attempt: number, features: Feature[], tunin
   addVariety(level, r);
   // Voyage: keep the moon's mirror within a size band (wide early on, small later)
   if (tuning.mirror) level.mirrorHalf = round(Math.min(tuning.mirror[1], Math.max(tuning.mirror[0], level.mirrorHalf)));
-  addSystem(level, r);
+  addSystem(level, r, tuning.planets);
   // pieces go in after the star system is built, so they sit on the beam's real path
   for (const f of placementOrder(features)) {
     if (f === 'plain') continue;
@@ -149,7 +153,7 @@ const ROMAN = ['I', 'II', 'III'];
  * Turns the board into a small star system: sometimes the giant becomes a sun, there is always at
  * least one more planet, and planets (and the giant) may get moons on a drawn orbit.
  */
-function addSystem(level: Level, r: () => number) {
+function addSystem(level: Level, r: () => number, planets?: number) {
   const between = (a: number, b: number) => a + (b - a) * r();
   const pick = <T,>(arr: readonly T[]) => arr[Math.floor(r() * arr.length)];
   const B = level.bounds;
@@ -170,7 +174,8 @@ function addSystem(level: Level, r: () => number) {
 
   // 2. one or two planets besides the giant or sun
   const planetCount = () => level.bodies.filter((b) => b.kind === 'planet').length;
-  const wanted = r() < 0.4 ? 2 : 1;
+  const roll = r(); // drawn either way, so a daily board is the same as before
+  const wanted = planets ?? (roll < 0.4 ? 2 : 1);
   for (let tries = 0; tries < 40 && planetCount() < wanted; tries++) {
     const rad = round(between(1.7, 2.4));
     const p = { x: round(between(-B.x + 8, B.x - 8)), z: round(between(-B.z + 7, B.z - 7)) };
@@ -478,6 +483,38 @@ function addOrbits(day: string, level: Level, solution: Placement, secret: strin
     else for (const m of moons) delete m.orbit!.laps;
   }
   if (!level.bodies.some((b) => b.orbit?.laps)) delete level.orbitPeriod;
+}
+
+/** The weekly challenge's tuning: a beacon three quarters the daily size, and two planets. */
+export const WEEKLY_TUNING = { targetR: 1.1, planets: 2 } as const;
+/** Boards tried for a weekly challenge; the one with the fewest winning shots is kept. */
+export const WEEKLY_CANDIDATES = 3;
+
+/** The weekly challenge always has two special pieces, from its own seed. */
+export function weeklyFeatures(start: string, secret = ''): Feature[] {
+  const r = rng(hash(`${seedKey(`week:${start}`, secret)}:features`));
+  const first = NEW_POOL[Math.floor(r() * NEW_POOL.length)];
+  const rest = NEW_POOL.filter((f) => f !== first);
+  return [first, rest[Math.floor(r() * rest.length)]];
+}
+
+/**
+ * The weekly challenge for the week starting `start` (a Saturday): the daily generator and solver
+ * with a fixed weekly seed, two pieces, a smaller beacon and more planets. Of a few solvable boards,
+ * the one with the fewest winning shots is kept (the hardest). Same physics as every other puzzle.
+ */
+export function generateWeekly(start: string, secret = ''): Generated {
+  const features = weeklyFeatures(start, secret);
+  const tuning: Tuning = { ...WEEKLY_TUNING, secret };
+  const found: Generated[] = [];
+  for (let k = 0; k < WEEKLY_CANDIDATES * 2 && found.length < WEEKLY_CANDIDATES; k++) {
+    const g = generateFrom(`week:${start}:${k}`, features, tuning, true);
+    if (g) found.push(g);
+  }
+  // two pieces that never fit together: the usual rules, which may drop the second one
+  const pick = found.length ? found.reduce((best, g) => (g.solutions < best.solutions ? g : best)) : generateFrom(`week:${start}`, features, tuning);
+  const n = weeklyNumber(start);
+  return { ...pick, level: { ...pick.level, day: weeklyKey(start), number: n, weekly: n } };
 }
 
 export function generateLevel(day: string, secret = ''): Generated {

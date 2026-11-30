@@ -28,6 +28,8 @@ export type Level = {
   number: number; // puzzle number since launch (Voyage levels: the level number)
   /** Set on Voyage levels: the level number. */
   voyage?: number;
+  /** Set on the weekly challenge: its number (day is week-YYYY-MM-DD, the Saturday it starts). */
+  weekly?: number;
   emitter: Emitter;
   /** More laser stations firing at the same moment. Any beam that reaches the beacon wins. */
   extraEmitters?: Emitter[];

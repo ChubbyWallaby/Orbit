@@ -4,7 +4,8 @@ import { chapterOf } from '@/game/voyage-spec';
 import type { ArchiveDay, VoyagePayload } from '@/server/game';
 import { pidHeaders } from './pid';
 
-export type Mode = { kind: 'daily' } | { kind: 'archive'; day: string } | { kind: 'voyage'; n?: number };
+/** `weekly`: this week's challenge (`n` is its number, once known). */
+export type Mode = { kind: 'daily' } | { kind: 'archive'; day: string } | { kind: 'voyage'; n?: number } | { kind: 'weekly'; n?: number };
 type Tab = 'voyage' | 'archive';
 
 async function get<T>(url: string): Promise<T> {
@@ -103,6 +104,7 @@ function ArchiveList({ mode, onGo }: { mode: Mode; onGo: (m: Mode) => void }) {
         {days.length === 0 ? <p className="empty">No past days yet. Come back tomorrow.</p> : (
           <ul className="days">
             <li><button className={mode.kind === 'daily' ? 'here' : ''} onClick={() => onGo({ kind: 'daily' })}><span>Today’s puzzle</span><span className="ds">daily</span></button></li>
+            <li><button className={mode.kind === 'weekly' ? 'here' : ''} onClick={() => onGo({ kind: 'weekly' })}><span>This week’s challenge</span><span className="ds">weekly</span></button></li>
             {days.map((d) => (
               <li key={d.day}>
                 <button className={mode.kind === 'archive' && mode.day === d.day ? 'here' : ''} onClick={() => onGo({ kind: 'archive', day: d.day })}>

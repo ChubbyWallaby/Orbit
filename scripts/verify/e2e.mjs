@@ -18,6 +18,8 @@ const APP_PH = `http://localhost:${PORT_PH}`;
 const NAME_RE = /^(Nova|Comet|Quasar|Pulsar|Nebula|Meteor|Photon|Zenith|Orion|Vega) \d{4,6}$/;
 const voyageLevels = JSON.parse(fs.readFileSync(path.join(ROOT, 'src/game/voyage-levels.json'), 'utf8'));
 const utcDay = (d = new Date()) => d.toISOString().slice(0, 10);
+/** The Saturday (UTC) the week of `day` started on: the weekly challenge's week (as in rules.ts). */
+const weekStart = (day) => { const d = new Date(day + 'T00:00:00Z'); return utcDay(new Date(d.getTime() - ((d.getUTCDay() + 1) % 7) * 86400000)); };
 
 const { chromium, devices } = loadPlaywright();
 const r = reporter();
@@ -213,6 +215,7 @@ async function linkPreviews() {
     { name: 'today (/ and /?ref=share)', urls: ['/', '/?ref=share'], q: { mode: 'daily', day: today } },
     { name: 'a past day (?day=)', urls: [`/?day=${yesterday}`, `/?ref=share&day=${yesterday}`], q: { mode: 'archive', day: yesterday } },
     { name: 'a Voyage level (?voyage=)', urls: ['/?voyage=7', '/?ref=share&voyage=7'], q: { mode: 'voyage', level: '7' } },
+    { name: 'the weekly challenge (?week=)', urls: ['/?week=1', '/?ref=share&week=1'], q: { mode: 'weekly', week: weekStart(today) } },
   ];
   for (const s of shapes) {
     await r.check(`link preview: ${s.name} carries og:image and twitter:image for its own 1200x630 PNG`, async () => {
@@ -229,7 +232,7 @@ async function linkPreviews() {
     });
   }
   await r.check('link preview: puzzles that are not out yet, or do not exist, get no image', async () => {
-    for (const q of [`mode=daily&day=${utcDay(new Date(Date.now() + 2 * 86400000))}`, 'mode=archive&day=2020-01-01', 'mode=voyage&level=0', 'mode=nope']) {
+    for (const q of [`mode=daily&day=${utcDay(new Date(Date.now() + 2 * 86400000))}`, 'mode=archive&day=2020-01-01', 'mode=voyage&level=0', `mode=weekly&week=${weekStart(utcDay(new Date(Date.now() + 7 * 86400000)))}`, 'mode=weekly&week=2020-01-04', 'mode=nope']) {
       const res = await fetch(`${APP}/og?${q}`);
       assert(res.status === 404, `/og?${q} answered ${res.status}, not 404`);
     }
@@ -425,6 +428,53 @@ async function voyageFlow() {
   await voyagePage?.ctx.close();
 }
 
+// ---- the weekly challenge ----
+
+async function weeklyFlow() {
+  await r.check('weekly: offered next to today\'s puzzle, two shots, then a Weekly #N result card, share text and its own board', async () => {
+    const { ctx, page, errors } = await visitor(APP);
+    await openPuzzle(page, '/', 'Daily #');
+    const chip = page.getByRole('button', { name: /^Weekly #\d+ challenge/ });
+    await chip.waitFor({ timeout: 10000 });
+    const n = Number((await chip.textContent()).match(/\d+/)[0]);
+    await chip.click();
+    // the first visit of the week waits for the generator (several boards are tried)
+    await fireButton(page).waitFor({ timeout: 60000 });
+    await page.locator('.meta', { hasText: `Weekly #${n} · week of` }).first().waitFor({ timeout: 60000 });
+    assert(new URLSearchParams(new URL(page.url()).search).get('week') === String(n), `the address is ${page.url()}, not ?week=${n}`);
+    assert(await page.locator('.pips .pip').count() === 2, `the weekly challenge shows ${await page.locator('.pips .pip').count()} shots, not 2`);
+    const answers = await playToEnd(page);
+    const sent = answers.filter((a) => a.status === 200);
+    assert(sent.length === 2 && sent.every((a) => a.request.day === 'week'), `expected two shots sent for day=week, got ${sent.map((a) => a.request.day).join(', ')}`);
+    assert(sent[1].body.status === 'lost', `after two misses the game is ${sent[1].body.status}, not lost`);
+    await page.locator('#resTitle', { hasText: `Weekly #${n}` }).waitFor({ timeout: 15000 });
+    assert(await page.locator('.card .facts', { hasText: '2/2' }).count() === 1, 'the result card does not say 2/2 shots');
+    // the share text, copied as is (no share sheet in this browser)
+    const text = (await page.locator('.card .share').textContent()).trim();
+    const lines = text.split('\n');
+    assert(lines[0] === `ORBIT Weekly #${n} 🌌`, `share text starts ${JSON.stringify(lines[0])}`);
+    assert(lines[1].startsWith('🟥🟥 '), `share text squares ${JSON.stringify(lines[1])}`);
+    assert(lines.at(-1) === `${SITE}/?ref=share&week=${n}`, `share link is ${lines.at(-1)}`);
+    await page.locator('.card').getByRole('button', { name: 'Copy result', exact: true }).click();
+    await page.waitForFunction(() => window.__copies.length > 0, null, { timeout: 5000 });
+    assert((await shares(page)).copies[0] === text, 'Copy result did not copy the text on the card');
+    // a third shot is refused: one set of shots per player per week
+    const again = await page.evaluate(() => fetch('/api/shot', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-orbit-pid': localStorage.getItem('orbit:pid') }, body: JSON.stringify({ day: 'week', placement: { moon: { x: 0, z: 0 }, angle: 0 }, moves: 1 }) }).then((x) => x.status));
+    assert(again === 409, `a third weekly shot was answered ${again}, not 409`);
+    // the week board lists the pilot; the day board does not
+    const week = await pageJson(page, '/api/leaderboard?scope=week');
+    assert(week.scope === 'week' && week.week === n && week.me?.you && week.me.score === 0, `the week board has ${JSON.stringify(week.me)} for the pilot (week ${week.week})`);
+    const day = await pageJson(page, '/api/leaderboard?scope=day');
+    assert(!day.me, 'the weekly game put the pilot on today\'s board');
+    // the result card's Leaderboard opens on the This week tab, with the pilot's row
+    await page.locator('.card').getByRole('button', { name: 'Leaderboard', exact: true }).click();
+    await page.getByRole('tab', { name: /This week/, selected: true }).waitFor({ timeout: 10000 });
+    await page.locator('tr.you').waitFor({ timeout: 10000 });
+    assert(!errors.length, 'page error: ' + errors[0]);
+    await ctx.close();
+  });
+}
+
 // ---- analytics ----
 
 function decodeBody(buf) {
@@ -610,6 +660,7 @@ async function main() {
     await dailyFlows();
     await archiveFlow();
     await voyageFlow();
+    await weeklyFlow();
     await r.check('with no analytics key, no request leaves the site', async () => {
       assert(!external.size, `requests went to ${[...external].join(', ')}`);
       const sent = fs.readFileSync(mockLog, 'utf8').trim();

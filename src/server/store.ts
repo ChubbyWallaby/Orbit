@@ -16,7 +16,8 @@ export type DayResult = { status: 'won' | 'lost'; score: number };
 /** Voyage progress: the highest level open, best stars per level, and the shots of the attempt in progress. */
 /** `seen`: when the player first opened level `n`; `attempt.lastT`: the orbit time of its last shot. */
 export type VoyageRow = { unlocked: number; stars: Record<number, number>; attempt: { n: number; shots: string[]; lastT?: number }; seen?: { n: number; ms: number } };
-export type BoardScope = 'day' | 'all' | 'voyage';
+/** `week`: the weekly challenge's board, keyed by the Saturday its week started. */
+export type BoardScope = 'day' | 'all' | 'voyage' | 'week';
 /**
  * The Voyage board ranks by total stars, then by levels cleared, packed into one sorted-set score.
  * On that board a `BoardEntry`'s `score` is the stars and `games` the levels cleared.
@@ -51,9 +52,11 @@ export interface Store {
   getHistory(pid: string, days: string[]): Promise<Record<string, DayResult>>;
   getVoyage(pid: string): Promise<VoyageRow>;
   setVoyage(pid: string, row: VoyageRow): Promise<void>;
+  /** Puts a finished weekly challenge on the board of the week starting `week` (a Saturday). */
+  setWeekScore(week: string, pid: string, score: number): Promise<void>;
   /** Puts a named pilot's Voyage progress on the Voyage board. */
   setVoyageScore(pid: string, stars: number, cleared: number): Promise<void>;
-  /** The top 10, plus the block of 10 around `pid` when they rank lower (see `windowStart`). */
+  /** The top 10, plus the block of 10 around `pid` when they rank lower (see `windowStart`). `day` is the week's Saturday for `week`. */
   board(scope: BoardScope, day: string, pid: string | null): Promise<{ top: BoardEntry[]; around: BoardEntry[]; me: BoardEntry | null; players: number }>;
   getStreak(pid: string, day: string): Promise<Streak>;
   getCached(key: string): Promise<string | null>;
@@ -94,6 +97,7 @@ const k = {
   shots: (day: string, pid: string) => `${NS}:shots:${day}:${pid}`,
   done: (day: string, pid: string) => `${NS}:done:${day}:${pid}`,
   dayBoard: (day: string) => `${NS}:lb:day:${day}`,
+  weekBoard: (week: string) => `${NS}:lb:week:${week}`,
   allBoard: `${NS}:lb:all`,
   voyageBoard: `${NS}:lb:voyage`,
   games: `${NS}:lb:games`,
@@ -214,6 +218,10 @@ class RedisStore implements Store {
   async setVoyage(pid: string, row: VoyageRow) {
     await this.r.set(k.voyage(pid), JSON.stringify(row));
   }
+  async setWeekScore(week: string, pid: string, score: number) {
+    await this.r.zadd(k.weekBoard(week), { score, member: pid });
+    await this.r.expire(k.weekBoard(week), DAY_TTL);
+  }
   async setVoyageScore(pid: string, stars: number, cleared: number) {
     await this.r.zadd(k.voyageBoard, { score: voyageBoardScore(stars, cleared), member: pid });
   }
@@ -227,7 +235,7 @@ class RedisStore implements Store {
   }
   async board(scope: BoardScope, day: string, pid: string | null) {
     const voyage = scope === 'voyage';
-    const key = scope === 'day' ? k.dayBoard(day) : voyage ? k.voyageBoard : k.allBoard;
+    const key = scope === 'day' ? k.dayBoard(day) : scope === 'week' ? k.weekBoard(day) : voyage ? k.voyageBoard : k.allBoard;
     const [rawTop, players, myIdx] = await Promise.all([
       this.r.zrange<(string | number)[]>(key, 0, TOP - 1, { rev: true, withScores: true }),
       this.r.zcard(key),
@@ -377,11 +385,18 @@ export class MemoryStore implements Store {
   voyages = new Map<string, VoyageRow>();
   async getVoyage(pid: string) { return structuredClone(this.voyages.get(pid) ?? newVoyage()); }
   async setVoyage(pid: string, row: VoyageRow) { this.voyages.set(pid, structuredClone(row)); }
+  weekBoards = new Map<string, Map<string, number>>();
+  async setWeekScore(week: string, pid: string, score: number) {
+    if (!this.weekBoards.has(week)) this.weekBoards.set(week, new Map());
+    this.weekBoards.get(week)!.set(pid, score);
+  }
   voyageBoard = new Map<string, number>();
   async setVoyageScore(pid: string, stars: number, cleared: number) { this.voyageBoard.set(pid, voyageBoardScore(stars, cleared)); }
   async board(scope: BoardScope, day: string, pid: string | null) {
     const voyage = scope === 'voyage';
-    const m = scope === 'day' ? this.dayBoards.get(day) ?? new Map<string, number>() : voyage ? this.voyageBoard : this.allBoard;
+    const m = scope === 'day' ? this.dayBoards.get(day) ?? new Map<string, number>()
+      : scope === 'week' ? this.weekBoards.get(day) ?? new Map<string, number>()
+      : voyage ? this.voyageBoard : this.allBoard;
     const ranked = rankEntries([...m.entries()].map(([id, score]): BoardEntry => voyage
       ? { ...voyageEntry(score), rank: 0, name: this.names.get(id) ?? 'Unknown pilot', you: id === pid }
       : { rank: 0, name: this.names.get(id) ?? 'Unknown pilot', score, games: this.games.get(id) ?? 0, best: this.streaks.get(id)?.best ?? 0, you: id === pid }), voyage);

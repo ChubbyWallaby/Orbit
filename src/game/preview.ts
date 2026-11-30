@@ -1,13 +1,15 @@
 // Link previews (Open Graph / Twitter cards): what a shared link shows before anyone opens it.
-// One image per puzzle: today's or a past day's puzzle by number and date, a Voyage level by number.
+// One image per puzzle: today's or a past day's puzzle by number and date, a Voyage level by number,
+// the weekly challenge by number and the Saturday its week started.
 // Never anything from the level itself, so a preview cannot give away the board or the answer.
-import { LAUNCH_DAY, SITE_URL, puzzleNumber } from './rules';
+import { LAUNCH_DAY, SITE_URL, WEEKLY_LAUNCH, puzzleNumber, weekStart, weeklyNumber } from './rules';
 import { voyageSpec } from './voyage-spec';
 
 export type Preview =
   | { kind: 'daily'; day: string; number: number }
   | { kind: 'archive'; day: string; number: number }
-  | { kind: 'voyage'; n?: number };
+  | { kind: 'voyage'; n?: number }
+  | { kind: 'weekly'; week: string; number: number };
 
 export const PREVIEW_SIZE = { width: 1200, height: 630 } as const;
 /** Bumped when the image design changes, so caches that kept the old one for a year fetch the new one. */
@@ -24,11 +26,13 @@ const voyageN = (raw: string | undefined) => {
 
 /**
  * Which preview a page address gets, read the same way as the game reads it: `?day=` (a past day),
- * `?voyage=` (a level), else today. A day that is not a playable past day falls back to today.
+ * `?week=` (this week's challenge, whatever the number), `?voyage=` (a level), else today. A day that
+ * is not a playable past day falls back to today.
  */
-export function previewForPage(q: { day?: string | string[]; voyage?: string | string[] }, today: string): Preview {
+export function previewForPage(q: { day?: string | string[]; voyage?: string | string[]; week?: string | string[] }, today: string): Preview {
   const day = first(q.day);
   if (isDay(day) && day >= LAUNCH_DAY && day < today) return { kind: 'archive', day, number: puzzleNumber(day) };
+  if (q.week !== undefined && weekStart(today) >= WEEKLY_LAUNCH) return { kind: 'weekly', week: weekStart(today), number: weeklyNumber(weekStart(today)) };
   if (q.voyage !== undefined) return { kind: 'voyage', n: voyageN(first(q.voyage)) };
   return { kind: 'daily', day: today, number: puzzleNumber(today) };
 }
@@ -36,7 +40,8 @@ export function previewForPage(q: { day?: string | string[]; voyage?: string | s
 /** The image route's address for a preview (relative; metadataBase makes it absolute). */
 export function previewImagePath(p: Preview): string {
   const q = new URLSearchParams({ mode: p.kind });
-  if (p.kind !== 'voyage') q.set('day', p.day);
+  if (p.kind === 'weekly') q.set('week', p.week);
+  else if (p.kind !== 'voyage') q.set('day', p.day);
   else if (p.n) q.set('level', String(p.n));
   q.set('v', PREVIEW_VERSION);
   return `/og?${q}`;
@@ -50,6 +55,12 @@ export function previewFromImageQuery(q: URLSearchParams, today: string): Previe
     if (raw === null) return { kind: 'voyage' };
     const n = voyageN(raw);
     return n ? { kind: 'voyage', n } : null;
+  }
+  if (mode === 'weekly') {
+    // a Saturday from the first week to this one
+    const week = q.get('week') ?? undefined;
+    if (!isDay(week) || weekStart(week) !== week || week < WEEKLY_LAUNCH || week > weekStart(today)) return null;
+    return { kind: 'weekly', week, number: weeklyNumber(week) };
   }
   const day = q.get('day') ?? undefined;
   if (!isDay(day) || day < LAUNCH_DAY || day > today) return null;
@@ -71,6 +82,15 @@ export function previewText(p: Preview): { title: string; eyebrow: string; headl
       headline: p.n ? `Level ${p.n}` : 'Voyage',
       sub: chapter ?? 'Levels that get harder as you go',
       alt: p.n ? `Orbit Voyage level ${p.n}${chapter ? `, ${chapter}` : ''}` : 'Orbit Voyage',
+    };
+  }
+  if (p.kind === 'weekly') {
+    return {
+      title: `Orbit Weekly #${p.number}: this week’s harder light-bending puzzle`,
+      eyebrow: 'Orbit · weekly challenge',
+      headline: `Weekly #${p.number}`,
+      sub: `Week of ${longDate(p.week)}`,
+      alt: `Orbit weekly challenge #${p.number}, week of ${longDate(p.week)}`,
     };
   }
   if (p.kind === 'archive') {
@@ -95,5 +115,6 @@ export function previewText(p: Preview): { title: string; eyebrow: string; headl
 export function previewPageUrl(p: Preview): string {
   if (p.kind === 'archive') return `${SITE_URL}/?day=${p.day}`;
   if (p.kind === 'voyage') return p.n ? `${SITE_URL}/?voyage=${p.n}` : `${SITE_URL}/?voyage`;
+  if (p.kind === 'weekly') return `${SITE_URL}/?week=${p.number}`;
   return `${SITE_URL}/`;
 }

@@ -25,6 +25,8 @@ Small moons go round their planets on the dashed orbit ring, so the board change
 
 The all-time leaderboard adds up every day's points. There is also a board for today.
 
+**Weekly challenge.** Every Saturday at midnight UTC a harder puzzle comes out and stays up for the week (`?week=N`; Weekly #1 is the week of Saturday 28 November 2026). It comes from the same generator and solver with a fixed weekly seed: always two special pieces, a smaller beacon, two planets, and of a few solvable boards the one with the fewest winning shots. It gives **two shots**, once per player for the whole week, scored and checked for scripts like the daily puzzle. It has its own **This week** board and adds nothing to the daily or all-time boards or the streak. Today's page offers it with a `Weekly #N challenge` link under the puzzle's date; its result is shared as `ORBIT Weekly #N`.
+
 New pilots can play straight away, without picking a name first. Their first shot (or helper) on today's puzzle gives them a generated pilot name such as `Nova 4821`, so a finished game always shows on the boards; they can change it from the result card or the leaderboard.
 
 Every shot is checked on the server: it re-runs the physics, counts the shot, and computes the score, so the browser cannot claim a result.
@@ -51,7 +53,7 @@ After today's puzzle, **More puzzles** offers two ways to keep playing. Neither 
 - `src/game/rules.ts`: scoring, helpers, puzzle calendar, share text
 - `src/game/scene.ts`: three.js renderer
 - `src/server/`: game service, Redis store, cookie-based player id
-- `src/app/api/*`: `today`, `player`, `helper`, `shot`, `leaderboard`, `archive`, `voyage`
+- `src/app/api/*`: `today`, `player`, `helper`, `shot`, `leaderboard`, `archive`, `voyage` (the weekly challenge goes through `today`, `shot` and `helper` with `day=week`, and `leaderboard?scope=week`)
 
 ## Running locally
 
@@ -91,5 +93,5 @@ Product analytics go to PostHog when `NEXT_PUBLIC_POSTHOG_KEY` (the project API 
 - Every event carries `app: "orbit"`, since the PostHog project is shared with other apps. Filter on it.
 - PostHog keeps its state in memory only: no cookies, no localStorage. A returning player counts as the same person through the anonymous player id the game already keeps (`orbit:pid` / the `orbit_pid` cookie). That id is the player's credential, so it never leaves the site: PostHog gets a one-way SHA-256 hash of it as the distinct id.
 - Page views (including the address changes for past days and Voyage levels) and page leave are captured, for time on site. Session recording is off; autocapture only records clicks on buttons and links, never text typed into a field.
-- Game events: `puzzle_viewed`, `first_shot`, `shot` (`attempt`), `puzzle_finished` (`attempts`, `time_taken_s`, `result`, `score` or `stars`), `name_set`, `result_shared` (`method`: `share` for the phone's share sheet, `clipboard` for Copy result), `leaderboard_viewed`, `helper_used`, `practice_started`. Each has `mode`: `daily`, `archive` or `voyage`.
-- A shared result links to `orbitpuzzle.com/?ref=share` (plus `&day=YYYY-MM-DD` for a past day, `&voyage=N` for Voyage), so visits from shared results show in the page views' address. The game ignores `ref` and keeps it in the address.
+- Game events: `puzzle_viewed`, `first_shot`, `shot` (`attempt`), `puzzle_finished` (`attempts`, `time_taken_s`, `result`, `score` or `stars`), `name_set`, `result_shared` (`method`: `share` for the phone's share sheet, `clipboard` for Copy result), `leaderboard_viewed`, `helper_used`, `practice_started`. Each has `mode`: `daily`, `archive`, `weekly` or `voyage`.
+- A shared result links to `orbitpuzzle.com/?ref=share` (plus `&day=YYYY-MM-DD` for a past day, `&voyage=N` for Voyage, `&week=N` for the weekly challenge), so visits from shared results show in the page views' address. The game ignores `ref` and keeps it in the address.

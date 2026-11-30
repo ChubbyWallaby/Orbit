@@ -1,7 +1,7 @@
 // Server-side game service. All score-affecting decisions happen here.
 import { constrainMoon, orbitClock, trace, withDestroyed, SATELLITE_RADIUS, type Level, type Placement, type Vec } from '@/game/engine';
-import { generateLevel, type Generated } from '@/game/generate';
-import { HELPER_ORDER, LAUNCH_DAY, MAX_SHOTS, puzzleNumber, scoreFor, utcDay, type HelperId } from '@/game/rules';
+import { generateLevel, generateWeekly, type Generated } from '@/game/generate';
+import { HELPER_ORDER, LAUNCH_DAY, MAX_SHOTS, WEEKLY_LAUNCH, WEEKLY_SHOTS, puzzleNumber, scoreFor, utcDay, weekOfKey, weekStart, weeklyKey, weeklyNumber, type HelperId } from '@/game/rules';
 import { buildVoyageLevel, PREBUILT, voyageSpec, voyageStars } from '@/game/voyage';
 import prebuilt from '@/game/voyage-levels.json';
 import { getStore, nameKey, prevDay, type DayResult, type Play, type Streak, type VoyageRow } from './store';
@@ -24,8 +24,19 @@ export type Me = { name: string | null; play: Play; streak: Streak };
 export type TodayPayload = { level: Level; me: Me; archive: boolean; now: number };
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
-/** Which day a request is for: today's puzzle (ranked) unless a past day is asked for. */
-export function resolveDay(raw: unknown, now = currentDay()): { day: string; ranked: boolean } {
+/** Asked for in place of a day: this week's challenge. */
+export const WEEK = 'week';
+/**
+ * Which puzzle a request is for: today's (ranked) unless a past day, or `week` (this week's
+ * challenge, ranked on its own board), is asked for. `day` is what the plays are stored under; for
+ * the weekly challenge it is week-YYYY-MM-DD and `week` is that Saturday.
+ */
+export function resolveDay(raw: unknown, now = currentDay()): { day: string; ranked: boolean; week?: string } {
+  if (raw === WEEK) {
+    const start = weekStart(now);
+    if (start < WEEKLY_LAUNCH) throw new GameError('The weekly challenge starts on Saturday 28 November 2026.', 404);
+    return { day: weeklyKey(start), ranked: true, week: start };
+  }
   if (raw === undefined || raw === null || raw === '' || raw === now) return { day: now, ranked: true };
   if (typeof raw !== 'string' || !DAY_RE.test(raw) || Number.isNaN(Date.parse(raw + 'T00:00:00Z'))) throw new GameError('Unknown puzzle.', 404);
   if (raw < LAUNCH_DAY) throw new GameError('Orbit started on 10 November 2026. There are no puzzles before that.', 404);
@@ -62,7 +73,8 @@ export function levelFor(day: string): Promise<Generated> {
       const key = `level:v5:${day}`; // v5: moons orbit
       const hit = await store.getCached(key);
       if (hit) return JSON.parse(hit) as Generated;
-      const fresh = generateLevel(day, seedSecret());
+      const week = weekOfKey(day);
+      const fresh = week ? generateWeekly(week, seedSecret()) : generateLevel(day, seedSecret());
       // kept for years: past days stay playable in the archive, the same as everyone played them
       await store.setCached(key, JSON.stringify(fresh), 60 * 60 * 24 * 365 * 5);
       return fresh;
@@ -145,16 +157,16 @@ async function playerFor(pid: string | null, ranked: boolean) {
   if (ranked && !(await getStore().getName(pid))) await autoName(pid);
   return pid;
 }
-const finishedText = (ranked: boolean) => (ranked ? "Today's puzzle is already finished." : 'You already finished this puzzle.');
+const finishedText = (ranked: boolean, week?: string) => (week ? "This week's challenge is already finished." : ranked ? "Today's puzzle is already finished." : 'You already finished this puzzle.');
 
 export async function applyHelper(pidIn: string | null, helper: unknown, rawDay?: unknown) {
-  const { day, ranked } = resolveDay(rawDay);
+  const { day, ranked, week } = resolveDay(rawDay);
   const pid = await playerFor(pidIn, ranked);
   // only helpers on offer today can be picked (the retired Ghost moon is refused)
   if (typeof helper !== 'string' || !(HELPER_ORDER as string[]).includes(helper)) throw new GameError('Unknown helper.');
   const store = getStore();
   const play = await playFor(day, pid);
-  if (play.status !== 'playing') throw new GameError(finishedText(ranked), 409);
+  if (play.status !== 'playing') throw new GameError(finishedText(ranked, week), 409);
   const helpers = await store.addHelper(day, pid, helper as HelperId);
   return { helpers, name: await store.getName(pid) };
 }
@@ -224,12 +236,14 @@ export const SCRIPT_MESSAGES: Record<string, string> = {
 };
 
 export async function shoot(pidIn: string | null, raw: unknown, rawDay?: unknown, proof: ShotProof = {}, now = Date.now()) {
-  const { day, ranked } = resolveDay(rawDay);
+  const { day, ranked, week } = resolveDay(rawDay);
   const pid = await playerFor(pidIn, ranked);
   const store = getStore();
   const { level } = await levelFor(day);
   const play = await playFor(day, pid);
-  if (play.status !== 'playing') throw new GameError(finishedText(ranked), 409);
+  if (play.status !== 'playing') throw new GameError(finishedText(ranked, week), 409);
+  // the weekly challenge has one shot fewer, and one set of shots per player for the whole week
+  const maxShots = week ? WEEKLY_SHOTS : MAX_SHOTS;
   const placement = parsePlacement(level, raw, play.helpers);
   const meta = await store.getShotMeta(day, pid);
   checkClock(level, placement.t, proof.slow === true, now, meta.lastT);
@@ -243,7 +257,7 @@ export async function shoot(pidIn: string | null, raw: unknown, rawDay?: unknown
     }
   }
   const shot = await store.reserveShot(day, pid);
-  if (shot > MAX_SHOTS) throw new GameError(ranked ? 'No shots left today.' : 'No shots left on this puzzle.', 409);
+  if (shot > maxShots) throw new GameError(week ? 'No shots left this week.' : ranked ? 'No shots left today.' : 'No shots left on this puzzle.', 409);
   await store.recordShot(day, pid, shot, res.result, placement.t);
   // the energized laser blows up every asteroid the beam hits; they stay gone for later shots
   const destroyed = play.helpers.includes('energized') ? res.rocksHit : [];
@@ -253,10 +267,11 @@ export async function shoot(pidIn: string | null, raw: unknown, rawDay?: unknown
   if (res.result === 'hit') {
     score = scoreFor(shot, play.helpers);
     status = 'won';
-    await store.finish(day, pid, 'won', score, ranked);
-  } else if (shot === MAX_SHOTS) {
-    status = 'lost';
-    await store.finish(day, pid, 'lost', 0, ranked);
+  } else if (shot === maxShots) status = 'lost';
+  if (status !== 'playing') {
+    // the weekly challenge has its own board: it adds nothing to the day or all-time boards or the streak
+    const first = await store.finish(day, pid, status, score, ranked && !week);
+    if (first && week) await store.setWeekScore(week, pid, score);
   }
   return { shot, result: res.result, bounces: res.bounces, hitName: res.hitName, destroyed, score, status, play: await store.getPlay(day, pid), streak: await store.getStreak(pid, currentDay()), name: await store.getName(pid) };
 }
@@ -364,6 +379,11 @@ export async function voyageShot(pidIn: string | null, rawN: unknown, raw: unkno
 }
 
 export async function leaderboard(pid: string | null, scope: unknown, day = currentDay()) {
+  if (scope === WEEK) {
+    // this week's challenge: the board of the week that started on the last Saturday
+    const start = weekStart(day);
+    return { scope: WEEK, day, week: weeklyNumber(start), ...(await getStore().board('week', start, pid)) };
+  }
   const s = scope === 'all' ? 'all' : scope === 'voyage' ? 'voyage' : 'day';
   return { scope: s, day, ...(await getStore().board(s, day, pid)) };
 }
