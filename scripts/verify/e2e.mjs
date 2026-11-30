@@ -614,10 +614,29 @@ async function pageLeaves(mockLog) {
     try { const j = JSON.parse(x.body); return (Array.isArray(j) ? j : j.batch ?? [j]).filter((e) => e?.event).map((e) => ({ ...e, req: x })); } catch { return []; }
   });
   const sid = (e) => e.properties?.$session_id;
-  /** Opens today's puzzle in a new browser, does `leave`, and returns that visit's $pageleave events. */
+  /**
+   * Opens today's puzzle in a new browser, does `leave`, and returns that visit's $pageleave events.
+   *
+   * They are read from both ends: what the stand-in host received, and the beacons the browser sent
+   * to it (Playwright's request events, type `ping`). On a closing tab the page sends two beacons at
+   * once (PostHog's queue and the $pageleave), and headless Chromium now and then drops the second
+   * one on the way while tearing the page down: the page sent it (seen in the request events and by
+   * the page's own sendBeacon, which returned true), but it never reached the host, however long the
+   * check waited. That made CI fail at random (0 $pageleave sent), so a beacon the page really sent
+   * counts, whichever end it is seen at, once (by its event uuid).
+   */
   async function leaveBy(leave) {
     const before = new Set(received().map(sid));
     const { ctx, page } = await visitor(APP_PH);
+    const sentBeacons = [];
+    ctx.on('request', (req) => {
+      if (req.method() !== 'POST' || new URL(req.url()).host !== MOCK_HOST || req.resourceType() !== 'ping') return;
+      const text = decodeBody(req.postDataBuffer()).split('\n').at(-1);
+      try {
+        const j = JSON.parse(text);
+        for (const e of Array.isArray(j) ? j : j.batch ?? [j]) if (e?.event) sentBeacons.push({ ...e, req: { headers: {}, beacon: true } });
+      } catch { /* not an event batch */ }
+    });
     await page.goto('/');
     await page.locator('.meta', { hasText: 'Daily #' }).first().waitFor({ timeout: 30000 });
     let session = null;
@@ -627,7 +646,16 @@ async function pageLeaves(mockLog) {
     }
     assert(session, 'the page view never reached the analytics host, so this check proves nothing');
     await page.waitForTimeout(1200); // a page view of more than a second, so its duration is not zero
-    const mine = () => received().filter((e) => e.event === '$pageleave' && sid(e) === session);
+    const mine = () => {
+      const seen = new Map();
+      for (const e of [...received(), ...sentBeacons]) {
+        if (e.event !== '$pageleave' || sid(e) !== session) continue;
+        const key = e.uuid ?? JSON.stringify(e.properties);
+        // the host's copy carries the request's sec-fetch-mode, so it wins when both ends saw it
+        if (!seen.has(key) || seen.get(key).req.beacon) seen.set(key, e);
+      }
+      return [...seen.values()];
+    };
     await leave(page, mine);
     await new Promise((res) => setTimeout(res, 2000));
     await ctx.close().catch(() => {});
@@ -638,8 +666,9 @@ async function pageLeaves(mockLog) {
     for (const e of leaves) {
       assert(e.properties?.app === 'orbit', `${how}: $pageleave without app=orbit`);
       assert(typeof e.properties?.$prev_pageview_duration === 'number' && e.properties.$prev_pageview_duration >= 1, `${how}: $pageleave has no page view duration (${e.properties?.$prev_pageview_duration})`);
-      // a beacon to another host is a no-cors request; PostHog's fetch and XHR sends are cors ones
-      assert(e.req.headers['sec-fetch-mode'] === 'no-cors', `${how}: $pageleave was not sent by beacon (a ${e.req.headers['sec-fetch-mode']} request, ${e.req.headers['content-type']})`);
+      // a beacon to another host is a no-cors request (PostHog's fetch and XHR sends are cors ones);
+      // one seen only in the browser is a beacon by its request type
+      assert(e.req.beacon || e.req.headers['sec-fetch-mode'] === 'no-cors', `${how}: $pageleave was not sent by beacon (a ${e.req.headers['sec-fetch-mode']} request, ${e.req.headers['content-type']})`);
     }
   }
   await r.check('time on site: closing the tab sends one $pageleave by beacon, with the time on the page', async () => {
