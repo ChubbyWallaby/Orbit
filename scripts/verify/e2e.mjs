@@ -58,10 +58,13 @@ async function visitor(base, { init, share = 'none' } = {}) {
   const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1, baseURL: base, permissions: ['clipboard-read', 'clipboard-write'] });
   // a real phone exposes neither webdriver nor userAgentData (whose brands say HeadlessChrome here);
   // posthog-js drops every event from a browser that looks automated
-  await ctx.addInitScript(() => {
+  // Playwright also hands a page that is unloading (navigating away) the desktop HeadlessChrome user
+  // agent, so PostHog would drop the page leave as a bot; a phone keeps its own user agent throughout
+  await ctx.addInitScript((ua) => {
     Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false });
     Object.defineProperty(Navigator.prototype, 'userAgentData', { get: () => undefined });
-  });
+    Object.defineProperty(Navigator.prototype, 'userAgent', { get: () => ua });
+  }, devices['iPhone 13'].userAgent);
   await ctx.addInitScript(shareSheet, share);
   if (init) await ctx.addInitScript(init.fn, init.arg);
   const page = await ctx.newPage();
@@ -566,6 +569,73 @@ async function analyticsOn(mockLog) {
   await ctx.close();
 }
 
+/** Makes the page hidden or visible again, as a phone does when the player switches apps and back. */
+const setVisibility = (page, state) => page.evaluate((st) => {
+  Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => st });
+  Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => st === 'hidden' });
+  document.dispatchEvent(new Event('visibilitychange'));
+}, state);
+
+/**
+ * Time on site: each way of leaving a page sends one $pageleave, by beacon, with how long the page
+ * was viewed. Each case is a fresh visitor on the analytics build; only the requests the mock host
+ * received for that visit are counted (matched by its session id).
+ */
+async function pageLeaves(mockLog) {
+  const received = () => fs.readFileSync(mockLog, 'utf8').split('\n').filter(Boolean).flatMap((l) => {
+    const x = JSON.parse(l);
+    try { const j = JSON.parse(x.body); return (Array.isArray(j) ? j : j.batch ?? [j]).filter((e) => e?.event).map((e) => ({ ...e, req: x })); } catch { return []; }
+  });
+  const sid = (e) => e.properties?.$session_id;
+  /** Opens today's puzzle in a new browser, does `leave`, and returns that visit's $pageleave events. */
+  async function leaveBy(leave) {
+    const before = new Set(received().map(sid));
+    const { ctx, page } = await visitor(APP_PH);
+    await page.goto('/');
+    await page.locator('.meta', { hasText: 'Daily #' }).first().waitFor({ timeout: 30000 });
+    let session = null;
+    for (let i = 0; i < 40 && !session; i++) {
+      await page.waitForTimeout(250);
+      session = sid(received().find((e) => e.event === '$pageview' && !before.has(sid(e))) ?? {});
+    }
+    assert(session, 'the page view never reached the analytics host, so this check proves nothing');
+    await page.waitForTimeout(1200); // a page view of more than a second, so its duration is not zero
+    const mine = () => received().filter((e) => e.event === '$pageleave' && sid(e) === session);
+    await leave(page, mine);
+    await new Promise((res) => setTimeout(res, 2000));
+    await ctx.close().catch(() => {});
+    return mine();
+  }
+  function expectLeaves(leaves, n, how) {
+    assert(leaves.length === n, `${how}: ${leaves.length} $pageleave sent, not ${n}`);
+    for (const e of leaves) {
+      assert(e.properties?.app === 'orbit', `${how}: $pageleave without app=orbit`);
+      assert(typeof e.properties?.$prev_pageview_duration === 'number' && e.properties.$prev_pageview_duration >= 1, `${how}: $pageleave has no page view duration (${e.properties?.$prev_pageview_duration})`);
+      // a beacon to another host is a no-cors request; PostHog's fetch and XHR sends are cors ones
+      assert(e.req.headers['sec-fetch-mode'] === 'no-cors', `${how}: $pageleave was not sent by beacon (a ${e.req.headers['sec-fetch-mode']} request, ${e.req.headers['content-type']})`);
+    }
+  }
+  await r.check('time on site: closing the tab sends one $pageleave by beacon, with the time on the page', async () => {
+    expectLeaves(await leaveBy((page) => page.close({ runBeforeUnload: true })), 1, 'tab closed');
+  });
+  await r.check('time on site: going to another site sends one $pageleave by beacon', async () => {
+    expectLeaves(await leaveBy((page) => page.goto(`http://${MOCK_HOST}/another-site`)), 1, 'went to another site');
+  });
+  await r.check('time on site: a page put in the background (phone) sends one $pageleave by beacon, one more after a return, none extra when then closed', async () => {
+    const leaves = await leaveBy(async (page, mine) => {
+      await setVisibility(page, 'hidden'); // the player switches to another app
+      await page.waitForTimeout(1500);
+      expectLeaves(mine(), 1, 'put in the background');
+      await setVisibility(page, 'visible'); // comes back,
+      await page.waitForTimeout(300);
+      await setVisibility(page, 'hidden'); // switches away again,
+      await page.waitForTimeout(1500);
+      await page.close({ runBeforeUnload: true }); // and the phone closes the page while it is hidden
+    });
+    expectLeaves(leaves, 2, 'background, return, background, then closed');
+  });
+}
+
 // ---- run ----
 
 async function main() {
@@ -616,6 +686,7 @@ async function main() {
       assert(!sent, 'the mock analytics host received requests from the no-key build');
     });
     await analyticsOn(mockLog);
+    await pageLeaves(mockLog);
   } finally {
     await browser.close();
     for (const s of servers) s.stop();
