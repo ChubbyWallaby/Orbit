@@ -241,6 +241,33 @@ async function linkPreviews() {
   });
 }
 
+// ---- server output: a page can answer 200 while the server logs an error for it ----
+
+/**
+ * Opens every page shape and the preview image on both apps, then fails if either server printed an
+ * error (for example Next.js complaining that `new Date()` was read while prerendering the metadata).
+ */
+async function serverOutput() {
+  const today = utcDay(), yesterday = utcDay(new Date(Date.now() - 86400000));
+  const urls = ['/', '/?ref=share', `/?day=${yesterday}`, `/?ref=share&day=${yesterday}`, '/?week=1', `/?week=week-${today}`, '/?voyage=7', `/og?mode=daily&day=${today}`, `/og?mode=archive&day=${yesterday}`];
+  await r.check('server: /, ?day=, ?week=, ?voyage= and /og print no errors on either app', async () => {
+    const apps = servers.filter((s) => s.name.startsWith('app'));
+    const before = apps.map((s) => s.errors().length);
+    for (const base of [APP, APP_PH]) {
+      for (const url of urls) {
+        for (const ua of [FB_BOT, devices['iPhone 13'].userAgent]) {
+          const res = await fetch(base + url, { headers: { 'user-agent': ua } });
+          assert(res.status === 200, `${base}${url} answered ${res.status}`);
+          await res.arrayBuffer();
+        }
+      }
+    }
+    await new Promise((res) => setTimeout(res, 1500)); // errors can be printed just after the answer
+    const found = apps.flatMap((s, i) => s.errors().slice(before[i]).map((e) => `${s.name}: ${e}`));
+    assert(!found.length, `${found.length} server error(s), first: ${found[0]}`);
+  });
+}
+
 // ---- the checks ----
 
 async function dailyFlows() {
@@ -587,10 +614,44 @@ async function pageLeaves(mockLog) {
     try { const j = JSON.parse(x.body); return (Array.isArray(j) ? j : j.batch ?? [j]).filter((e) => e?.event).map((e) => ({ ...e, req: x })); } catch { return []; }
   });
   const sid = (e) => e.properties?.$session_id;
-  /** Opens today's puzzle in a new browser, does `leave`, and returns that visit's $pageleave events. */
+  /**
+   * Opens today's puzzle in a new browser, does `leave`, and returns that visit's $pageleave events.
+   *
+   * They are read from both ends: what the stand-in host received, and the beacons the browser sent
+   * to it (Playwright's request events, type `ping`). On a closing tab the page sends two beacons at
+   * once (PostHog's queue and the $pageleave), and headless Chromium now and then drops the second
+   * one on the way while tearing the page down: the page sent it (seen in the request events and by
+   * the page's own sendBeacon, which returned true), but it never reached the host, however long the
+   * check waited. That made CI fail at random (0 $pageleave sent), so a beacon the page really sent
+   * counts, whichever end it is seen at, once (by its event uuid).
+   */
   async function leaveBy(leave) {
     const before = new Set(received().map(sid));
-    const { ctx, page } = await visitor(APP_PH);
+    // what happened while leaving, printed if the check fails: the page's own pagehide, visibility
+    // changes and sendBeacon results, and the requests the browser sent to the analytics host
+    const t0 = Date.now();
+    const trace = [];
+    const note = (m) => trace.push(`${((Date.now() - t0) / 1000).toFixed(1)}s ${m}`);
+    const { ctx, page } = await visitor(APP_PH, { init: { fn: () => {
+      const tell = (m) => { try { window.__leaveTrace?.(m); } catch { /* page going away */ } };
+      const send = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = (u, d) => { const ok = send(u, d); tell(`sendBeacon ${new URL(u, location.href).pathname} -> ${ok}`); return ok; };
+      addEventListener('pagehide', () => tell('pagehide'));
+      document.addEventListener('visibilitychange', () => tell(`visibility ${document.visibilityState}`));
+    } } });
+    await page.exposeBinding('__leaveTrace', (_src, m) => note(`page: ${m}`));
+    page.on('close', () => note('tab closed'));
+    const sentBeacons = [];
+    ctx.on('request', (req) => {
+      if (req.method() !== 'POST' || new URL(req.url()).host !== MOCK_HOST) return;
+      note(`request ${req.resourceType()} ${new URL(req.url()).pathname}`);
+      if (req.resourceType() !== 'ping') return;
+      const text = decodeBody(req.postDataBuffer()).split('\n').at(-1);
+      try {
+        const j = JSON.parse(text);
+        for (const e of Array.isArray(j) ? j : j.batch ?? [j]) if (e?.event) sentBeacons.push({ ...e, req: { headers: {}, beacon: true } });
+      } catch { /* not an event batch */ }
+    });
     await page.goto('/');
     await page.locator('.meta', { hasText: 'Daily #' }).first().waitFor({ timeout: 30000 });
     let session = null;
@@ -600,23 +661,38 @@ async function pageLeaves(mockLog) {
     }
     assert(session, 'the page view never reached the analytics host, so this check proves nothing');
     await page.waitForTimeout(1200); // a page view of more than a second, so its duration is not zero
-    const mine = () => received().filter((e) => e.event === '$pageleave' && sid(e) === session);
+    const mine = () => {
+      const seen = new Map();
+      for (const e of [...received(), ...sentBeacons]) {
+        if (e.event !== '$pageleave' || sid(e) !== session) continue;
+        const key = e.uuid ?? JSON.stringify(e.properties);
+        // the host's copy carries the request's sec-fetch-mode, so it wins when both ends saw it
+        if (!seen.has(key) || seen.get(key).req.beacon) seen.set(key, e);
+      }
+      return [...seen.values()];
+    };
+    note('leaving');
     await leave(page, mine);
+    // give the beacon time to land; longer if none has been seen yet (a slow runner)
     await new Promise((res) => setTimeout(res, 2000));
+    for (let i = 0; i < 20 && !mine().length; i++) await new Promise((res) => setTimeout(res, 250));
     await ctx.close().catch(() => {});
-    return mine();
+    return Object.assign(mine(), { trace });
   }
+  /** Closes the tab with its unload handlers run, and waits until it is really closed (slow runners take a while). */
+  const closeTab = (page) => Promise.all([page.waitForEvent('close', { timeout: 20000 }), page.close({ runBeforeUnload: true })]);
   function expectLeaves(leaves, n, how) {
-    assert(leaves.length === n, `${how}: ${leaves.length} $pageleave sent, not ${n}`);
+    assert(leaves.length === n, `${how}: ${leaves.length} $pageleave sent, not ${n} (${(leaves.trace ?? []).join('; ')})`);
     for (const e of leaves) {
       assert(e.properties?.app === 'orbit', `${how}: $pageleave without app=orbit`);
       assert(typeof e.properties?.$prev_pageview_duration === 'number' && e.properties.$prev_pageview_duration >= 1, `${how}: $pageleave has no page view duration (${e.properties?.$prev_pageview_duration})`);
-      // a beacon to another host is a no-cors request; PostHog's fetch and XHR sends are cors ones
-      assert(e.req.headers['sec-fetch-mode'] === 'no-cors', `${how}: $pageleave was not sent by beacon (a ${e.req.headers['sec-fetch-mode']} request, ${e.req.headers['content-type']})`);
+      // a beacon to another host is a no-cors request (PostHog's fetch and XHR sends are cors ones);
+      // one seen only in the browser is a beacon by its request type
+      assert(e.req.beacon || e.req.headers['sec-fetch-mode'] === 'no-cors', `${how}: $pageleave was not sent by beacon (a ${e.req.headers['sec-fetch-mode']} request, ${e.req.headers['content-type']})`);
     }
   }
   await r.check('time on site: closing the tab sends one $pageleave by beacon, with the time on the page', async () => {
-    expectLeaves(await leaveBy((page) => page.close({ runBeforeUnload: true })), 1, 'tab closed');
+    expectLeaves(await leaveBy(closeTab), 1, 'tab closed');
   });
   await r.check('time on site: going to another site sends one $pageleave by beacon', async () => {
     expectLeaves(await leaveBy((page) => page.goto(`http://${MOCK_HOST}/another-site`)), 1, 'went to another site');
@@ -630,7 +706,7 @@ async function pageLeaves(mockLog) {
       await page.waitForTimeout(300);
       await setVisibility(page, 'hidden'); // switches away again,
       await page.waitForTimeout(1500);
-      await page.close({ runBeforeUnload: true }); // and the phone closes the page while it is hidden
+      await closeTab(page); // and the phone closes the page while it is hidden
     });
     expectLeaves(leaves, 2, 'background, return, background, then closed');
   });
@@ -675,6 +751,7 @@ async function main() {
     return ctx;
   };
   try {
+    await serverOutput();
     await linkPreviews();
     await reminderFiles();
     await dailyFlows();
@@ -687,6 +764,10 @@ async function main() {
     });
     await analyticsOn(mockLog);
     await pageLeaves(mockLog);
+    await r.check('server: neither app printed an error during the whole run', async () => {
+      const found = servers.filter((s) => s.name.startsWith('app')).flatMap((s) => s.errors().map((e) => `${s.name}: ${e}`));
+      assert(!found.length, `${found.length} server error(s), first: ${found[0]}`);
+    });
   } finally {
     await browser.close();
     for (const s of servers) s.stop();

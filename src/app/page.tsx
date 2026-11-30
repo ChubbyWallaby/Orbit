@@ -1,6 +1,7 @@
 import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { connection } from 'next/server';
+import { io } from 'next/cache';
 import { currentDay } from '@/server/game';
 import { PREVIEW_SIZE, previewForPage, previewImagePath, previewPageUrl, previewText } from '@/game/preview';
 import Game from './Game';
@@ -12,7 +13,13 @@ type Props = { searchParams: Promise<{ [key: string]: string | string[] | undefi
  * each get their own title and image (src/app/og/route.tsx). Nothing about the board is shown.
  */
 export async function generateMetadata({ searchParams }: Props): Promise<Metadata> {
-  const p = previewForPage(await searchParams, currentDay());
+  const query = await searchParams;
+  // Today comes from the clock (`new Date()`). With Cache Components a prerender of this page (at
+  // build time or for a prefetch, where searchParams can already be known) must not read the clock:
+  // `io()` stops the prerender here, and at request time it resolves at once, so a visitor still gets
+  // the preview for the day of their request.
+  await io();
+  const p = previewForPage(query, currentDay());
   const text = previewText(p);
   const image = { url: previewImagePath(p), ...PREVIEW_SIZE, alt: text.alt, type: 'image/png' };
   return {
