@@ -53,7 +53,7 @@ After today's puzzle, **More puzzles** offers two ways to keep playing. Neither 
 - `src/game/rules.ts`: scoring, helpers, puzzle calendar, share text
 - `src/game/scene.ts`: three.js renderer
 - `src/server/`: game service, Redis store, cookie-based player id
-- `src/app/api/*`: `today`, `player`, `helper`, `shot`, `leaderboard`, `archive`, `voyage` (the weekly challenge goes through `today`, `shot` and `helper` with `day=week`, and `leaderboard?scope=week`)
+- `src/app/api/*`: `today`, `player`, `helper`, `shot`, `leaderboard`, `archive`, `voyage` (the weekly challenge is opened through `today` with `day=week`, played through `shot` and `helper` with the loaded week's key `day=week-<Saturday>`, which is refused with 409 once that week has ended, and ranked by `leaderboard?scope=week`); `cron` warms today, tomorrow, this week's challenge and, from Thursday, next week's
 
 ## Running locally
 

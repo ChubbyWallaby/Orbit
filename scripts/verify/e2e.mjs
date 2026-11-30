@@ -56,8 +56,8 @@ const shares = (page) => page.evaluate(() => ({ shares: window.__shares, copies:
 const SITE = 'https://orbitpuzzle.com';
 
 /** A brand-new visitor: fresh cookies and storage, on a phone (most players are). */
-async function visitor(base, { init, share = 'none' } = {}) {
-  const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1, baseURL: base, permissions: ['clipboard-read', 'clipboard-write'] });
+async function visitor(base, { init, share = 'none', viewport } = {}) {
+  const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1, baseURL: base, permissions: ['clipboard-read', 'clipboard-write'], ...(viewport ? { viewport } : {}) });
   // a real phone exposes neither webdriver nor userAgentData (whose brands say HeadlessChrome here);
   // posthog-js drops every event from a browser that looks automated
   // Playwright also hands a page that is unloading (navigating away) the desktop HeadlessChrome user
@@ -448,7 +448,9 @@ async function weeklyFlow() {
     assert(await page.locator('.pips .pip').count() === 2, `the weekly challenge shows ${await page.locator('.pips .pip').count()} shots, not 2`);
     const answers = await playToEnd(page);
     const sent = answers.filter((a) => a.status === 200);
-    assert(sent.length === 2 && sent.every((a) => a.request.day === 'week'), `expected two shots sent for day=week, got ${sent.map((a) => a.request.day).join(', ')}`);
+    // each shot names the week the page loaded, so a shot fired after Saturday 00:00 UTC cannot land on the next week
+    const weekKey = `week-${weekStart(utcDay())}`;
+    assert(sent.length === 2 && sent.every((a) => a.request.day === weekKey), `expected two shots sent for day=${weekKey}, got ${sent.map((a) => a.request.day).join(', ')}`);
     assert(sent[1].body.status === 'lost', `after two misses the game is ${sent[1].body.status}, not lost`);
     await page.locator('#resTitle', { hasText: `Weekly #${n}` }).waitFor({ timeout: 15000 });
     assert(await page.locator('.card .facts', { hasText: '2/2' }).count() === 1, 'the result card does not say 2/2 shots');
@@ -462,8 +464,15 @@ async function weeklyFlow() {
     await page.waitForFunction(() => window.__copies.length > 0, null, { timeout: 5000 });
     assert((await shares(page)).copies[0] === text, 'Copy result did not copy the text on the card');
     // a third shot is refused: one set of shots per player per week
-    const again = await page.evaluate(() => fetch('/api/shot', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-orbit-pid': localStorage.getItem('orbit:pid') }, body: JSON.stringify({ day: 'week', placement: { moon: { x: 0, z: 0 }, angle: 0 }, moves: 1 }) }).then((x) => x.status));
-    assert(again === 409, `a third weekly shot was answered ${again}, not 409`);
+    const post = (day) => page.evaluate((d) => fetch('/api/shot', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-orbit-pid': localStorage.getItem('orbit:pid') }, body: JSON.stringify({ day: d, placement: { moon: { x: 0, z: 0 }, angle: 0 }, moves: 1 }) }).then(async (x) => ({ status: x.status, error: (await x.json()).error })), day);
+    const again = await post(weekKey);
+    assert(again.status === 409 && /already finished/.test(again.error), `a third weekly shot was answered ${again.status} ${again.error}`);
+    // a shot for last week (a board left open over Saturday 00:00 UTC), or for a bare "week", is told the week has ended
+    const lastWeek = `week-${weekStart(utcDay(new Date(Date.now() - 7 * 86400000)))}`;
+    for (const d of [lastWeek, 'week']) {
+      const old = await post(d);
+      assert(old.status === 409 && /has ended/.test(old.error), `a shot for ${d} was answered ${old.status} ${old.error}, not 409 "has ended"`);
+    }
     // the week board lists the pilot; the day board does not
     const week = await pageJson(page, '/api/leaderboard?scope=week');
     assert(week.scope === 'week' && week.week === n && week.me?.you && week.me.score === 0, `the week board has ${JSON.stringify(week.me)} for the pilot (week ${week.week})`);
@@ -473,9 +482,49 @@ async function weeklyFlow() {
     await page.locator('.card').getByRole('button', { name: 'Leaderboard', exact: true }).click();
     await page.getByRole('tab', { name: /This week/, selected: true }).waitFor({ timeout: 10000 });
     await page.locator('tr.you').waitFor({ timeout: 10000 });
+    // the week board shows rank, pilot and points: games played and the best streak are daily figures
+    const heads = (await page.locator('.card.board thead th').allTextContents()).map((t) => t.trim());
+    assert(JSON.stringify(heads) === JSON.stringify(['#', 'Pilot', 'Points']), `the week board's columns are ${heads.join(', ')}`);
+    assert(await page.locator('.card.board tr.you td').count() === 3, 'the pilot\'s row on the week board does not have 3 cells');
     assert(!errors.length, 'page error: ' + errors[0]);
     await ctx.close();
   });
+}
+
+// ---- the header on small phones ----
+
+async function phoneHeader() {
+  const yesterday = utcDay(new Date(Date.now() - 86400000));
+  for (const width of [360, 320]) {
+    await r.check(`phone header: at ${width} px, Leaderboard and More puzzles stay on screen, the links are at least 24 px tall, and the header Leaderboard chip opens the board on /, ?week= and ?day=`, async () => {
+      const { ctx, page, errors } = await visitor(APP, { viewport: { width, height: Math.round(width * 2) } });
+      for (const [url, metaText] of [['/', 'Daily #'], ['/?week=1', 'Weekly #'], [`/?day=${yesterday}`, 'Archive']]) {
+        await page.goto(url);
+        await fireButton(page).waitFor({ timeout: 60000 });
+        await page.locator('.meta', { hasText: metaText }).first().waitFor({ timeout: 60000 });
+        const header = page.locator('header.top');
+        for (const name of ['Leaderboard', 'More puzzles']) {
+          const box = await header.getByRole('button', { name, exact: true }).boundingBox();
+          assert(box, `${url}: the header has no ${name} chip`);
+          assert(box.x >= 0 && box.x + box.width <= width + 0.5, `${url} at ${width} px: the ${name} chip spans ${Math.round(box.x)} to ${Math.round(box.x + box.width)} px, off screen`);
+        }
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+        assert(overflow <= 0, `${url} at ${width} px: the page is ${overflow} px wider than the screen`);
+        for (const link of await header.locator('.meta-link').all()) {
+          const b = await link.boundingBox();
+          assert(b && b.height >= 24, `${url} at ${width} px: "${(await link.textContent()).trim()}" is ${b && Math.round(b.height)} px tall, under 24`);
+          assert(b.x + b.width <= width + 0.5, `${url} at ${width} px: "${(await link.textContent()).trim()}" runs off screen`);
+        }
+        // a real tap on the chip (not a click through anything covering it) opens the board
+        await header.getByRole('button', { name: 'Leaderboard', exact: true }).tap();
+        await page.locator('#lbTitle').waitFor({ timeout: 10000 });
+        await page.locator('.card.board').getByRole('button', { name: 'Close', exact: true }).click();
+        await page.locator('#lbTitle').waitFor({ state: 'detached', timeout: 10000 });
+      }
+      assert(!errors.length, 'page error: ' + errors[0]);
+      await ctx.close();
+    });
+  }
 }
 
 // ---- analytics ----
@@ -637,10 +686,44 @@ async function pageLeaves(mockLog) {
     try { const j = JSON.parse(x.body); return (Array.isArray(j) ? j : j.batch ?? [j]).filter((e) => e?.event).map((e) => ({ ...e, req: x })); } catch { return []; }
   });
   const sid = (e) => e.properties?.$session_id;
-  /** Opens today's puzzle in a new browser, does `leave`, and returns that visit's $pageleave events. */
+  /**
+   * Opens today's puzzle in a new browser, does `leave`, and returns that visit's $pageleave events.
+   *
+   * They are read from both ends: what the stand-in host received, and the beacons the browser sent
+   * to it (Playwright's request events, type `ping`). On a closing tab the page sends two beacons at
+   * once (PostHog's queue and the $pageleave), and headless Chromium now and then drops the second
+   * one on the way while tearing the page down: the page sent it (seen in the request events and by
+   * the page's own sendBeacon, which returned true), but it never reached the host, however long the
+   * check waited. That made CI fail at random (0 $pageleave sent), so a beacon the page really sent
+   * counts, whichever end it is seen at, once (by its event uuid).
+   */
   async function leaveBy(leave) {
     const before = new Set(received().map(sid));
-    const { ctx, page } = await visitor(APP_PH);
+    // what happened while leaving, printed if the check fails: the page's own pagehide, visibility
+    // changes and sendBeacon results, and the requests the browser sent to the analytics host
+    const t0 = Date.now();
+    const trace = [];
+    const note = (m) => trace.push(`${((Date.now() - t0) / 1000).toFixed(1)}s ${m}`);
+    const { ctx, page } = await visitor(APP_PH, { init: { fn: () => {
+      const tell = (m) => { try { window.__leaveTrace?.(m); } catch { /* page going away */ } };
+      const send = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = (u, d) => { const ok = send(u, d); tell(`sendBeacon ${new URL(u, location.href).pathname} -> ${ok}`); return ok; };
+      addEventListener('pagehide', () => tell('pagehide'));
+      document.addEventListener('visibilitychange', () => tell(`visibility ${document.visibilityState}`));
+    } } });
+    await page.exposeBinding('__leaveTrace', (_src, m) => note(`page: ${m}`));
+    page.on('close', () => note('tab closed'));
+    const sentBeacons = [];
+    ctx.on('request', (req) => {
+      if (req.method() !== 'POST' || new URL(req.url()).host !== MOCK_HOST) return;
+      note(`request ${req.resourceType()} ${new URL(req.url()).pathname}`);
+      if (req.resourceType() !== 'ping') return;
+      const text = decodeBody(req.postDataBuffer()).split('\n').at(-1);
+      try {
+        const j = JSON.parse(text);
+        for (const e of Array.isArray(j) ? j : j.batch ?? [j]) if (e?.event) sentBeacons.push({ ...e, req: { headers: {}, beacon: true } });
+      } catch { /* not an event batch */ }
+    });
     await page.goto('/');
     await page.locator('.meta', { hasText: 'Daily #' }).first().waitFor({ timeout: 30000 });
     let session = null;
@@ -650,23 +733,38 @@ async function pageLeaves(mockLog) {
     }
     assert(session, 'the page view never reached the analytics host, so this check proves nothing');
     await page.waitForTimeout(1200); // a page view of more than a second, so its duration is not zero
-    const mine = () => received().filter((e) => e.event === '$pageleave' && sid(e) === session);
+    const mine = () => {
+      const seen = new Map();
+      for (const e of [...received(), ...sentBeacons]) {
+        if (e.event !== '$pageleave' || sid(e) !== session) continue;
+        const key = e.uuid ?? JSON.stringify(e.properties);
+        // the host's copy carries the request's sec-fetch-mode, so it wins when both ends saw it
+        if (!seen.has(key) || seen.get(key).req.beacon) seen.set(key, e);
+      }
+      return [...seen.values()];
+    };
+    note('leaving');
     await leave(page, mine);
+    // give the beacon time to land; longer if none has been seen yet (a slow runner)
     await new Promise((res) => setTimeout(res, 2000));
+    for (let i = 0; i < 20 && !mine().length; i++) await new Promise((res) => setTimeout(res, 250));
     await ctx.close().catch(() => {});
-    return mine();
+    return Object.assign(mine(), { trace });
   }
+  /** Closes the tab with its unload handlers run, and waits until it is really closed (slow runners take a while). */
+  const closeTab = (page) => Promise.all([page.waitForEvent('close', { timeout: 20000 }), page.close({ runBeforeUnload: true })]);
   function expectLeaves(leaves, n, how) {
-    assert(leaves.length === n, `${how}: ${leaves.length} $pageleave sent, not ${n}`);
+    assert(leaves.length === n, `${how}: ${leaves.length} $pageleave sent, not ${n} (${(leaves.trace ?? []).join('; ')})`);
     for (const e of leaves) {
       assert(e.properties?.app === 'orbit', `${how}: $pageleave without app=orbit`);
       assert(typeof e.properties?.$prev_pageview_duration === 'number' && e.properties.$prev_pageview_duration >= 1, `${how}: $pageleave has no page view duration (${e.properties?.$prev_pageview_duration})`);
-      // a beacon to another host is a no-cors request; PostHog's fetch and XHR sends are cors ones
-      assert(e.req.headers['sec-fetch-mode'] === 'no-cors', `${how}: $pageleave was not sent by beacon (a ${e.req.headers['sec-fetch-mode']} request, ${e.req.headers['content-type']})`);
+      // a beacon to another host is a no-cors request (PostHog's fetch and XHR sends are cors ones);
+      // one seen only in the browser is a beacon by its request type
+      assert(e.req.beacon || e.req.headers['sec-fetch-mode'] === 'no-cors', `${how}: $pageleave was not sent by beacon (a ${e.req.headers['sec-fetch-mode']} request, ${e.req.headers['content-type']})`);
     }
   }
   await r.check('time on site: closing the tab sends one $pageleave by beacon, with the time on the page', async () => {
-    expectLeaves(await leaveBy((page) => page.close({ runBeforeUnload: true })), 1, 'tab closed');
+    expectLeaves(await leaveBy(closeTab), 1, 'tab closed');
   });
   await r.check('time on site: going to another site sends one $pageleave by beacon', async () => {
     expectLeaves(await leaveBy((page) => page.goto(`http://${MOCK_HOST}/another-site`)), 1, 'went to another site');
@@ -680,7 +778,7 @@ async function pageLeaves(mockLog) {
       await page.waitForTimeout(300);
       await setVisibility(page, 'hidden'); // switches away again,
       await page.waitForTimeout(1500);
-      await page.close({ runBeforeUnload: true }); // and the phone closes the page while it is hidden
+      await closeTab(page); // and the phone closes the page while it is hidden
     });
     expectLeaves(leaves, 2, 'background, return, background, then closed');
   });
@@ -731,6 +829,7 @@ async function main() {
     await archiveFlow();
     await voyageFlow();
     await weeklyFlow();
+    await phoneHeader();
     await r.check('with no analytics key, no request leaves the site', async () => {
       assert(!external.size, `requests went to ${[...external].join(', ')}`);
       const sent = fs.readFileSync(mockLog, 'utf8').trim();

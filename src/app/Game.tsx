@@ -183,10 +183,14 @@ export default function Game() {
   const archiveDay = mode?.kind === 'archive' ? mode.day : undefined;
   const ranked = mode?.kind === 'daily';
   const weekly = mode?.kind === 'weekly';
-  /** What the server is told to play instead of today: a past day, or `week` for this week's challenge. */
-  const dayParam = archiveDay ?? (weekly ? 'week' : undefined);
   const modeName = isVoyage ? 'voyage' : archiveDay ? 'archive' : weekly ? 'weekly' : 'daily';
   const level = data?.level ?? null;
+  /**
+   * What a shot or helper is sent for instead of today: a past day, or the week this page loaded
+   * (week-YYYY-MM-DD). Never just `week`: a shot fired after Saturday 00:00 UTC from Friday's board
+   * must not land on the new week (the server answers 409 and the page asks for a reload).
+   */
+  const dayParam = archiveDay ?? (weekly ? (level?.weekly ? level.day : 'week') : undefined);
   const maxShots = level ? shotsFor(level) : MAX_SHOTS;
   const finished = play.status !== 'playing';
   const canAim = !finished || practice;

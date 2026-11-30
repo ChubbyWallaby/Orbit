@@ -57,11 +57,13 @@ export default function Leaderboard({ onClose, puzzleNumber, weekNumber, initial
             <table>
               <thead>{scope === 'voyage'
                 ? <tr><th>#</th><th>Pilot</th><th className="num">Levels</th><th className="num">Stars</th></tr>
+                : scope === 'week'
+                ? <tr><th>#</th><th>Pilot</th><th className="num">Points</th></tr>
                 : <tr><th>#</th><th>Pilot</th><th className="num">Games</th><th className="num" title="Longest run of days with the beacon lit">Best streak</th><th className="num">Points</th></tr>}</thead>
               <tbody>
-                {board.top.map((e, i) => <Row key={i} e={e} voyage={scope === 'voyage'} />)}
+                {board.top.map((e, i) => <Row key={i} e={e} scope={scope} />)}
                 {gap && <tr className="gap"><td colSpan={5}>⋯</td></tr>}
-                {around.map((e) => <Row key={`a${e.rank}`} e={e} voyage={scope === 'voyage'} />)}
+                {around.map((e) => <Row key={`a${e.rank}`} e={e} scope={scope} />)}
               </tbody>
             </table>
           )}
@@ -74,12 +76,13 @@ export default function Leaderboard({ onClose, puzzleNumber, weekNumber, initial
   );
 }
 
-function Row({ e, voyage }: { e: BoardEntry; voyage: boolean }) {
+// the week board shows only points: games played and the best streak are about the daily puzzle
+function Row({ e, scope }: { e: BoardEntry; scope: Scope }) {
   return (
     <tr className={e.you ? 'you' : ''}>
       <td className={`rank ${e.rank === 1 ? 'medal-1' : ''}`}>{e.rank}</td>
       <td>{e.name}{e.you ? ' (you)' : ''}</td>
-      {voyage ? <>
+      {scope === 'week' ? <td className="num">{e.score.toLocaleString('en')}</td> : scope === 'voyage' ? <>
         <td className="num">{e.games}</td>
         <td className="num">{e.score.toLocaleString('en')}</td>
       </> : <>

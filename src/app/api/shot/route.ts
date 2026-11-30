@@ -1,6 +1,9 @@
 import { shoot } from '@/server/game';
 import { body, ensurePid, handle } from '@/server/http';
 
+// a cold puzzle (above all a weekly challenge) can take several seconds to build on first use
+export const maxDuration = 60;
+
 export async function POST(req: Request) {
   return handle(async () => {
     const { placement, day, moves, slow } = await body(req);

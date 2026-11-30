@@ -489,6 +489,15 @@ function addOrbits(day: string, level: Level, solution: Placement, secret: strin
 export const WEEKLY_TUNING = { targetR: 1.1, planets: 2 } as const;
 /** Boards tried for a weekly challenge; the one with the fewest winning shots is kept. */
 export const WEEKLY_CANDIDATES = 3;
+/**
+ * The most boards (generator attempts, each 0.1 to 0.2 s) one weekly challenge may try: per
+ * candidate, for the week's own pair of pieces, and in all (other pairs included). Counts rather than
+ * a clock, so the same week always gives the same board on any machine. Before these limits a cold
+ * generation took 3.5 to 67 s (up to 480 attempts); now at most 160 attempts, and usually under 80.
+ */
+export const WEEKLY_CANDIDATE_ATTEMPTS = 40;
+export const WEEKLY_PAIR_ATTEMPTS = 80;
+export const WEEKLY_ATTEMPTS = 160;
 
 /** The weekly challenge always has two special pieces, from its own seed. */
 export function weeklyFeatures(start: string, secret = ''): Feature[] {
@@ -498,23 +507,53 @@ export function weeklyFeatures(start: string, secret = ''): Feature[] {
   return [first, rest[Math.floor(r() * rest.length)]];
 }
 
+/** Every pair of two different pieces, the week's own pair first, then the others in an order drawn from the week's seed. */
+export function weeklyPairs(start: string, secret = ''): Feature[][] {
+  const first = weeklyFeatures(start, secret);
+  const others: Feature[][] = [];
+  for (const [i, a] of NEW_POOL.entries()) for (const b of NEW_POOL.slice(i + 1)) if (!first.includes(a) || !first.includes(b)) others.push([a, b]);
+  const r = rng(hash(`${seedKey(`week:${start}`, secret)}:pairs`));
+  for (let i = others.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [others[i], others[j]] = [others[j], others[i]]; }
+  return [first, ...others];
+}
+
+/** The special pieces a board really has (never 'plain'). */
+export const piecesOn = (level: Level): Feature[] => NEW_POOL.filter((f) => hasFeature(level, f));
+
 /**
  * The weekly challenge for the week starting `start` (a Saturday): the daily generator and solver
  * with a fixed weekly seed, two pieces, a smaller beacon and more planets. Of a few solvable boards,
  * the one with the fewest winning shots is kept (the hardest). Same physics as every other puzzle.
+ *
+ * It never gives a board with fewer than two pieces: if the week's pair does not fit within the
+ * budget, the next pair is tried, and if no pair fits at all it throws rather than ship a weaker board.
+ * `opts` is for tests (other pairs, a smaller budget).
  */
-export function generateWeekly(start: string, secret = ''): Generated {
-  const features = weeklyFeatures(start, secret);
+export function generateWeekly(start: string, secret = '', opts: { pairs?: Feature[][]; attempts?: number } = {}): Generated {
   const tuning: Tuning = { ...WEEKLY_TUNING, secret };
-  const found: Generated[] = [];
-  for (let k = 0; k < WEEKLY_CANDIDATES * 2 && found.length < WEEKLY_CANDIDATES; k++) {
-    const g = generateFrom(`week:${start}:${k}`, features, tuning, true);
-    if (g) found.push(g);
+  let left = opts.attempts ?? WEEKLY_ATTEMPTS;
+  for (const [p, features] of (opts.pairs ?? weeklyPairs(start, secret)).entries()) {
+    const found: Generated[] = [];
+    let pairLeft = Math.min(WEEKLY_PAIR_ATTEMPTS, left);
+    // the week's own pair keeps the seeds it always had; another pair gets its own
+    const seed = (k: number) => (p === 0 ? `week:${start}:${k}` : `week:${start}:${features.join('+')}:${k}`);
+    for (let k = 0; k < WEEKLY_CANDIDATES * 2 && found.length < WEEKLY_CANDIDATES && pairLeft > 0; k++) {
+      const limit = Math.min(WEEKLY_CANDIDATE_ATTEMPTS, pairLeft);
+      const g = generateFrom(seed(k), features, tuning, true, limit);
+      const used = g ? g.attempts : limit;
+      pairLeft -= used;
+      left -= used;
+      if (g && features.every((f) => hasFeature(g.level, f))) found.push(g);
+    }
+    if (found.length) {
+      const pick = found.reduce((best, g) => (g.solutions < best.solutions ? g : best));
+      const n = weeklyNumber(start);
+      // `attempts`: every board tried for this week, not only the chosen one's
+      return { ...pick, attempts: (opts.attempts ?? WEEKLY_ATTEMPTS) - left, level: { ...pick.level, day: weeklyKey(start), number: n, weekly: n } };
+    }
+    if (left <= 0) break;
   }
-  // two pieces that never fit together: the usual rules, which may drop the second one
-  const pick = found.length ? found.reduce((best, g) => (g.solutions < best.solutions ? g : best)) : generateFrom(`week:${start}`, features, tuning);
-  const n = weeklyNumber(start);
-  return { ...pick, level: { ...pick.level, day: weeklyKey(start), number: n, weekly: n } };
+  throw new Error(`No weekly challenge with two pieces could be built for the week of ${start}.`);
 }
 
 export function generateLevel(day: string, secret = ''): Generated {
@@ -526,9 +565,9 @@ export function generateLevel(day: string, secret = ''): Generated {
  * dropped and null is returned when no level can be made (Voyage levels must have their piece).
  */
 export function generateFrom(seed: string, features: Feature[], tuning?: Tuning): Generated;
-export function generateFrom(seed: string, features: Feature[], tuning: Tuning, strict: boolean): Generated | null;
-export function generateFrom(seed: string, features: Feature[], tuning: Tuning = {}, strict = false): Generated | null {
-  for (let attempt = 0; attempt < 80; attempt++) {
+export function generateFrom(seed: string, features: Feature[], tuning: Tuning, strict: boolean, limit?: number): Generated | null;
+export function generateFrom(seed: string, features: Feature[], tuning: Tuning = {}, strict = false, limit = 80): Generated | null {
+  for (let attempt = 0; attempt < limit; attempt++) {
     // after many failed tries, drop the second piece, then fall back to a plain level for the day
     const fs: Feature[] = strict ? features : attempt < 60 ? (attempt < 40 ? features : features.slice(0, 1)) : ['plain'];
     const level = buildCandidate(seed, attempt, fs, tuning);
