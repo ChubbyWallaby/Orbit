@@ -41,13 +41,26 @@ export function cleanEnv(extra = {}) {
 /** What the app prints when it falls back to the in-memory store (src/server/store.ts). */
 export const MEMORY_STORE_LINE = 'using the in-memory store';
 
+/**
+ * Server output that means a request went wrong even though it answered: an uncaught error, or a
+ * Next.js prerender complaint such as reading `new Date()` while prerendering (which players hit
+ * on / from 29 Nov 2026 while every page still answered 200).
+ */
+export const SERVER_ERROR_RE = /(^|\n)\s*(⨯\s*)?(Error|TypeError|RangeError|ReferenceError|SyntaxError)\b|while prerendering|blocking-prerender/;
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Starts a process and resolves once `url` answers, or rejects with the last lines of its output. */
 export async function startServer(name, cmd, args, { env, url, timeoutMs = 60000 }) {
   const child = spawn(cmd, args, { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   let log = '', memoryStore = false;
-  const keep = (b) => { const t = b.toString(); if (t.includes(MEMORY_STORE_LINE)) memoryStore = true; log = (log + t).slice(-4000); };
+  const errors = [];
+  const keep = (b) => {
+    const t = b.toString();
+    if (t.includes(MEMORY_STORE_LINE)) memoryStore = true;
+    if (SERVER_ERROR_RE.test(t)) errors.push(t.trim().split('\n').slice(0, 2).join(' | '));
+    log = (log + t).slice(-4000);
+  };
   child.stdout.on('data', keep); child.stderr.on('data', keep);
   let exited = null;
   child.on('exit', (code) => { exited = code ?? 'signal'; });
@@ -55,7 +68,7 @@ export async function startServer(name, cmd, args, { env, url, timeoutMs = 60000
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (exited !== null) throw new Error(`${name} exited (${exited}) before it was ready:\n${log}`);
-    try { if ((await fetch(url)).status < 500) return { name, stop, log: () => log, memoryStore: () => memoryStore }; } catch { /* not up yet */ }
+    try { if ((await fetch(url)).status < 500) return { name, stop, log: () => log, memoryStore: () => memoryStore, errors: () => errors.slice() }; } catch { /* not up yet */ }
     await sleep(300);
   }
   stop();

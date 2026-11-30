@@ -241,6 +241,33 @@ async function linkPreviews() {
   });
 }
 
+// ---- server output: a page can answer 200 while the server logs an error for it ----
+
+/**
+ * Opens every page shape and the preview image on both apps, then fails if either server printed an
+ * error (for example Next.js complaining that `new Date()` was read while prerendering the metadata).
+ */
+async function serverOutput() {
+  const today = utcDay(), yesterday = utcDay(new Date(Date.now() - 86400000));
+  const urls = ['/', '/?ref=share', `/?day=${yesterday}`, `/?ref=share&day=${yesterday}`, '/?week=1', `/?week=week-${today}`, '/?voyage=7', `/og?mode=daily&day=${today}`, `/og?mode=archive&day=${yesterday}`];
+  await r.check('server: /, ?day=, ?week=, ?voyage= and /og print no errors on either app', async () => {
+    const apps = servers.filter((s) => s.name.startsWith('app'));
+    const before = apps.map((s) => s.errors().length);
+    for (const base of [APP, APP_PH]) {
+      for (const url of urls) {
+        for (const ua of [FB_BOT, devices['iPhone 13'].userAgent]) {
+          const res = await fetch(base + url, { headers: { 'user-agent': ua } });
+          assert(res.status === 200, `${base}${url} answered ${res.status}`);
+          await res.arrayBuffer();
+        }
+      }
+    }
+    await new Promise((res) => setTimeout(res, 1500)); // errors can be printed just after the answer
+    const found = apps.flatMap((s, i) => s.errors().slice(before[i]).map((e) => `${s.name}: ${e}`));
+    assert(!found.length, `${found.length} server error(s), first: ${found[0]}`);
+  });
+}
+
 // ---- the checks ----
 
 async function dailyFlows() {
@@ -675,6 +702,7 @@ async function main() {
     return ctx;
   };
   try {
+    await serverOutput();
     await linkPreviews();
     await reminderFiles();
     await dailyFlows();
@@ -687,6 +715,10 @@ async function main() {
     });
     await analyticsOn(mockLog);
     await pageLeaves(mockLog);
+    await r.check('server: neither app printed an error during the whole run', async () => {
+      const found = servers.filter((s) => s.name.startsWith('app')).flatMap((s) => s.errors().map((e) => `${s.name}: ${e}`));
+      assert(!found.length, `${found.length} server error(s), first: ${found[0]}`);
+    });
   } finally {
     await browser.close();
     for (const s of servers) s.stop();
