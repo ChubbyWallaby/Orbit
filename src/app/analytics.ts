@@ -52,18 +52,44 @@ export function initAnalytics(pid: string | null) {
       // clicks on buttons and links only: never text typed into a field (e.g. the pilot name)
       autocapture: { dom_event_allowlist: ['click'], element_allowlist: ['a', 'button'], capture_copied_text: false },
       capture_pageview: 'history_change', // the game changes the address for past days and Voyage levels
-      capture_pageleave: true, // with page views, this measures time on the page
+      // page leaves (time on the page) are sent by trackPageLeaves below, which also covers a phone
+      // putting the page in the background; PostHog's own would send a second one on pagehide
+      capture_pageleave: false,
       person_profiles: 'identified_only',
       ...(id ? { bootstrap: { distinctID: id, isIdentifiedID: true } } : {}),
       // set on every event, including the first page view sent during init
       before_send: (e) => (e ? { ...e, properties: { ...e.properties, app: APP } } : e),
     });
     posthog.register({ app: APP });
+    trackPageLeaves(posthog);
     ph = posthog;
     const queued = pending;
     pending = [];
     for (const fn of queued) fn(posthog);
   }).catch(() => { /* blocked by the browser or an extension: play goes on */ });
+}
+
+/**
+ * Sends `$pageleave` (PostHog works out the time on the page from it) when the visitor leaves: on
+ * `pagehide` (tab closed, another site, reload), and when the page is hidden, which is the last
+ * thing a phone reliably tells a page when the player switches apps: it may be closed later
+ * without any other event. One per leave: a page that is hidden and then closed sends one, and a
+ * player who comes back and leaves again sends another. Sent by beacon, which outlives the page.
+ */
+function trackPageLeaves(posthog: PostHog) {
+  let left = false;
+  const leave = () => {
+    if (left) return;
+    left = true;
+    posthog.capture('$pageleave', null, { transport: 'sendBeacon', send_instantly: true });
+  };
+  addEventListener('pagehide', leave);
+  // back from the background, or from the back/forward cache: the visit goes on
+  addEventListener('pageshow', (e) => { if (e.persisted) left = false; });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') leave();
+    else left = false;
+  });
 }
 
 export function capture(event: AnalyticsEvent, props: Properties = {}) {
