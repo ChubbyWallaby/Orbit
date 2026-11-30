@@ -627,10 +627,25 @@ async function pageLeaves(mockLog) {
    */
   async function leaveBy(leave) {
     const before = new Set(received().map(sid));
-    const { ctx, page } = await visitor(APP_PH);
+    // what happened while leaving, printed if the check fails: the page's own pagehide, visibility
+    // changes and sendBeacon results, and the requests the browser sent to the analytics host
+    const t0 = Date.now();
+    const trace = [];
+    const note = (m) => trace.push(`${((Date.now() - t0) / 1000).toFixed(1)}s ${m}`);
+    const { ctx, page } = await visitor(APP_PH, { init: { fn: () => {
+      const tell = (m) => { try { window.__leaveTrace?.(m); } catch { /* page going away */ } };
+      const send = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = (u, d) => { const ok = send(u, d); tell(`sendBeacon ${new URL(u, location.href).pathname} -> ${ok}`); return ok; };
+      addEventListener('pagehide', () => tell('pagehide'));
+      document.addEventListener('visibilitychange', () => tell(`visibility ${document.visibilityState}`));
+    } } });
+    await page.exposeBinding('__leaveTrace', (_src, m) => note(`page: ${m}`));
+    page.on('close', () => note('tab closed'));
     const sentBeacons = [];
     ctx.on('request', (req) => {
-      if (req.method() !== 'POST' || new URL(req.url()).host !== MOCK_HOST || req.resourceType() !== 'ping') return;
+      if (req.method() !== 'POST' || new URL(req.url()).host !== MOCK_HOST) return;
+      note(`request ${req.resourceType()} ${new URL(req.url()).pathname}`);
+      if (req.resourceType() !== 'ping') return;
       const text = decodeBody(req.postDataBuffer()).split('\n').at(-1);
       try {
         const j = JSON.parse(text);
@@ -656,13 +671,18 @@ async function pageLeaves(mockLog) {
       }
       return [...seen.values()];
     };
+    note('leaving');
     await leave(page, mine);
+    // give the beacon time to land; longer if none has been seen yet (a slow runner)
     await new Promise((res) => setTimeout(res, 2000));
+    for (let i = 0; i < 20 && !mine().length; i++) await new Promise((res) => setTimeout(res, 250));
     await ctx.close().catch(() => {});
-    return mine();
+    return Object.assign(mine(), { trace });
   }
+  /** Closes the tab with its unload handlers run, and waits until it is really closed (slow runners take a while). */
+  const closeTab = (page) => Promise.all([page.waitForEvent('close', { timeout: 20000 }), page.close({ runBeforeUnload: true })]);
   function expectLeaves(leaves, n, how) {
-    assert(leaves.length === n, `${how}: ${leaves.length} $pageleave sent, not ${n}`);
+    assert(leaves.length === n, `${how}: ${leaves.length} $pageleave sent, not ${n} (${(leaves.trace ?? []).join('; ')})`);
     for (const e of leaves) {
       assert(e.properties?.app === 'orbit', `${how}: $pageleave without app=orbit`);
       assert(typeof e.properties?.$prev_pageview_duration === 'number' && e.properties.$prev_pageview_duration >= 1, `${how}: $pageleave has no page view duration (${e.properties?.$prev_pageview_duration})`);
@@ -672,7 +692,7 @@ async function pageLeaves(mockLog) {
     }
   }
   await r.check('time on site: closing the tab sends one $pageleave by beacon, with the time on the page', async () => {
-    expectLeaves(await leaveBy((page) => page.close({ runBeforeUnload: true })), 1, 'tab closed');
+    expectLeaves(await leaveBy(closeTab), 1, 'tab closed');
   });
   await r.check('time on site: going to another site sends one $pageleave by beacon', async () => {
     expectLeaves(await leaveBy((page) => page.goto(`http://${MOCK_HOST}/another-site`)), 1, 'went to another site');
@@ -686,7 +706,7 @@ async function pageLeaves(mockLog) {
       await page.waitForTimeout(300);
       await setVisibility(page, 'hidden'); // switches away again,
       await page.waitForTimeout(1500);
-      await page.close({ runBeforeUnload: true }); // and the phone closes the page while it is hidden
+      await closeTab(page); // and the phone closes the page while it is hidden
     });
     expectLeaves(leaves, 2, 'background, return, background, then closed');
   });
