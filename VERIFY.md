@@ -27,6 +27,7 @@ The browser checks run the production builds with every Redis, analytics, pixel 
 
 | Browser check | Proves |
 | --- | --- |
+| server: `/`, `?day=`, `?week=`, `?voyage=` and `/og` print no errors on either app | every page shape (as a crawler and as a phone) and the preview image answer 200 on both builds, and neither `next start` prints an error, such as Next.js reading `new Date()` while prerendering the page's metadata (what players hit on `/` from 29 Nov 2026, while the page still answered 200) |
 | link preview: today (`/` and `/?ref=share`) carries og:image and twitter:image for its own 1200x630 PNG | fetched as Facebook's crawler (`facebookexternalhit`), the page has `og:image` and `twitter:image` in its `<head>`, both the same `https://orbitpuzzle.com/og?mode=daily&day=<today>` image, and `twitter:card` is `summary_large_image`; a phone browser gets the same tags; that image, fetched from the local app, is a PNG of 1200x630 with a public `Cache-Control` of at least a day |
 | link preview: a past day (`?day=`) … | the same for `/?day=<yesterday>` and `/?ref=share&day=<yesterday>`, with `mode=archive&day=<yesterday>` |
 | link preview: a Voyage level (`?voyage=`) … | the same for `/?voyage=7` and `/?ref=share&voyage=7`, with `mode=voyage&level=7` |
@@ -57,6 +58,7 @@ The browser checks run the production builds with every Redis, analytics, pixel 
 | time on site: closing the tab sends one `$pageleave` by beacon, with the time on the page | a fresh visitor opens today's puzzle and the tab is really closed (`page.close` with unload handlers run): exactly one `$pageleave` for that visit is sent by `sendBeacon` (a `no-cors` request at the mock host, or a `ping` request in the browser: PostHog's fetch and XHR sends are `cors`), with `app: "orbit"` and a `$prev_pageview_duration` of at least a second. All three time-on-site checks count a page leave seen at either end, once: on a closing tab the page sends two beacons at once, and headless Chromium now and then drops the second on its way to the host although the page sent it (this failed CI at random) |
 | time on site: going to another site sends one `$pageleave` by beacon | the same, when the page really navigates to another site |
 | time on site: a page put in the background (phone) sends one `$pageleave` by beacon, one more after a return, none extra when then closed | the page becomes hidden (what a phone tells a page when the player switches apps): one `$pageleave` arrives; it comes back, is hidden again (a second one), then the tab is closed while hidden: no third. Hidden is a stand-in (see Not covered) |
+| server: neither app printed an error during the whole run | after every check above, neither app's output has an error line or a Next.js prerender complaint |
 
 Every browser visitor hides what makes PostHog drop events as a bot: `navigator.webdriver`, `navigator.userAgentData` (whose brands say HeadlessChrome) and, because Playwright gives a page that is unloading the desktop HeadlessChrome user agent, `navigator.userAgent`, which stays the phone's.
 
