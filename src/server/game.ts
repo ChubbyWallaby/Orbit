@@ -1,7 +1,7 @@
 // Server-side game service. All score-affecting decisions happen here.
 import { constrainMoon, orbitClock, trace, withDestroyed, SATELLITE_RADIUS, type Level, type Placement, type Vec } from '@/game/engine';
-import { generateLevel, type Generated } from '@/game/generate';
-import { HELPER_ORDER, LAUNCH_DAY, MAX_SHOTS, puzzleNumber, scoreFor, utcDay, type HelperId } from '@/game/rules';
+import { generateLevel, generateWeekly, type Generated } from '@/game/generate';
+import { HELPER_ORDER, LAUNCH_DAY, MAX_SHOTS, WEEKLY_LAUNCH, WEEKLY_SHOTS, puzzleNumber, scoreFor, utcDay, weekOfKey, weekStart, weeklyKey, weeklyNumber, type HelperId } from '@/game/rules';
 import { buildVoyageLevel, PREBUILT, voyageSpec, voyageStars } from '@/game/voyage';
 import prebuilt from '@/game/voyage-levels.json';
 import { getStore, nameKey, prevDay, type DayResult, type Play, type Streak, type VoyageRow } from './store';
@@ -24,8 +24,31 @@ export type Me = { name: string | null; play: Play; streak: Streak };
 export type TodayPayload = { level: Level; me: Me; archive: boolean; now: number };
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
-/** Which day a request is for: today's puzzle (ranked) unless a past day is asked for. */
-export function resolveDay(raw: unknown, now = currentDay()): { day: string; ranked: boolean } {
+/** Asked for in place of a day when opening a puzzle: this week's challenge, whichever week that is. */
+export const WEEK = 'week';
+export const WEEK_ENDED = 'This week’s challenge has ended. Reload the page for the new one.';
+/**
+ * Which puzzle a request is for: today's (ranked) unless a past day, or this week's challenge
+ * (ranked on its own board), is asked for. `day` is what the plays are stored under; for the weekly
+ * challenge it is week-YYYY-MM-DD and `week` is that Saturday.
+ *
+ * The weekly challenge is opened with `week` and played with the key of the week the page loaded
+ * (week-YYYY-MM-DD). A key is only accepted while it is still the current week: a shot fired after
+ * Saturday 00:00 UTC from a board loaded on Friday is turned away (409), never spent on the new week.
+ */
+export function resolveDay(raw: unknown, now = currentDay()): { day: string; ranked: boolean; week?: string } {
+  if (raw === WEEK) {
+    const start = weekStart(now);
+    if (start < WEEKLY_LAUNCH) throw new GameError('The weekly challenge starts on Saturday 28 November 2026.', 404);
+    return { day: weeklyKey(start), ranked: true, week: start };
+  }
+  const asked = typeof raw === 'string' ? weekOfKey(raw) : null;
+  if (asked) {
+    const start = weekStart(now);
+    if (asked > start) throw new GameError('That puzzle is not out yet.', 404);
+    if (asked < start || start < WEEKLY_LAUNCH) throw new GameError(WEEK_ENDED, 409);
+    return { day: weeklyKey(start), ranked: true, week: start };
+  }
   if (raw === undefined || raw === null || raw === '' || raw === now) return { day: now, ranked: true };
   if (typeof raw !== 'string' || !DAY_RE.test(raw) || Number.isNaN(Date.parse(raw + 'T00:00:00Z'))) throw new GameError('Unknown puzzle.', 404);
   if (raw < LAUNCH_DAY) throw new GameError('Orbit started on 10 November 2026. There are no puzzles before that.', 404);
@@ -52,20 +75,53 @@ function seedSecret(): string {
   return s;
 }
 
+/** How long one server may hold the generation lock: longer than the slowest (bounded) generation. */
+export const GEN_LOCK_SECONDS = 50;
+/** How long a request waits for another server's generation before giving up (under maxDuration, 60 s). */
+export const GEN_WAIT_MS = 45_000;
+const GEN_POLL_MS = 250;
+const LEVEL_TTL = 60 * 60 * 24 * 365 * 5;
+
+/**
+ * A level from the cache, or built once. Only the caller that takes the short lock (SET NX) builds it;
+ * others wait for it to appear in the cache instead of building it again. If the builder dies, its
+ * lock runs out and the next caller builds it.
+ */
+export async function cachedOrBuilt(key: string, build: () => Generated, waitMs = GEN_WAIT_MS): Promise<Generated> {
+  const store = getStore();
+  const token = Math.random().toString(36).slice(2);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const hit = await store.getCached(key);
+    if (hit) return JSON.parse(hit) as Generated;
+    if (await store.lock(key, token, GEN_LOCK_SECONDS)) {
+      try {
+        const again = await store.getCached(key); // built by someone else while we were waiting
+        if (again) return JSON.parse(again) as Generated;
+        const fresh = build();
+        // kept for years: past days stay playable in the archive, the same as everyone played them
+        await store.setCached(key, JSON.stringify(fresh), LEVEL_TTL);
+        return fresh;
+      } finally {
+        await store.unlock(key, token);
+      }
+    }
+    if (Date.now() >= deadline) throw new GameError('The puzzle is still being prepared. Try again in a moment.', 503);
+    await new Promise((res) => setTimeout(res, GEN_POLL_MS));
+  }
+}
+
 // Each day's level is generated once, then cached in memory and in the store (generation can take seconds).
 const memo = new Map<string, Promise<Generated>>();
+/** Forgets the in-memory copies, as a fresh server would (tests). */
+export const forgetLevelsForTests = () => memo.clear();
 export function levelFor(day: string): Promise<Generated> {
   let g = memo.get(day);
   if (!g) {
     g = (async () => {
-      const store = getStore();
-      const key = `level:v5:${day}`; // v5: moons orbit
-      const hit = await store.getCached(key);
-      if (hit) return JSON.parse(hit) as Generated;
-      const fresh = generateLevel(day, seedSecret());
-      // kept for years: past days stay playable in the archive, the same as everyone played them
-      await store.setCached(key, JSON.stringify(fresh), 60 * 60 * 24 * 365 * 5);
-      return fresh;
+      const week = weekOfKey(day);
+      // v5: moons orbit
+      return cachedOrBuilt(`level:v5:${day}`, () => (week ? generateWeekly(week, seedSecret()) : generateLevel(day, seedSecret())));
     })();
     g.catch(() => memo.delete(day));
     memo.set(day, g);
@@ -145,16 +201,25 @@ async function playerFor(pid: string | null, ranked: boolean) {
   if (ranked && !(await getStore().getName(pid))) await autoName(pid);
   return pid;
 }
-const finishedText = (ranked: boolean) => (ranked ? "Today's puzzle is already finished." : 'You already finished this puzzle.');
+const finishedText = (ranked: boolean, week?: string) => (week ? "This week's challenge is already finished." : ranked ? "Today's puzzle is already finished." : 'You already finished this puzzle.');
+
+/**
+ * A shot or helper names the puzzle the page loaded. For the weekly challenge that is the week's key:
+ * a bare `week` (from a page loaded before this rule) could land on a newer week, so it is refused.
+ */
+function resolvePlay(rawDay: unknown) {
+  if (rawDay === WEEK) throw new GameError(WEEK_ENDED, 409);
+  return resolveDay(rawDay);
+}
 
 export async function applyHelper(pidIn: string | null, helper: unknown, rawDay?: unknown) {
-  const { day, ranked } = resolveDay(rawDay);
+  const { day, ranked, week } = resolvePlay(rawDay);
   const pid = await playerFor(pidIn, ranked);
   // only helpers on offer today can be picked (the retired Ghost moon is refused)
   if (typeof helper !== 'string' || !(HELPER_ORDER as string[]).includes(helper)) throw new GameError('Unknown helper.');
   const store = getStore();
   const play = await playFor(day, pid);
-  if (play.status !== 'playing') throw new GameError(finishedText(ranked), 409);
+  if (play.status !== 'playing') throw new GameError(finishedText(ranked, week), 409);
   const helpers = await store.addHelper(day, pid, helper as HelperId);
   return { helpers, name: await store.getName(pid) };
 }
@@ -224,12 +289,14 @@ export const SCRIPT_MESSAGES: Record<string, string> = {
 };
 
 export async function shoot(pidIn: string | null, raw: unknown, rawDay?: unknown, proof: ShotProof = {}, now = Date.now()) {
-  const { day, ranked } = resolveDay(rawDay);
+  const { day, ranked, week } = resolvePlay(rawDay);
   const pid = await playerFor(pidIn, ranked);
   const store = getStore();
   const { level } = await levelFor(day);
   const play = await playFor(day, pid);
-  if (play.status !== 'playing') throw new GameError(finishedText(ranked), 409);
+  if (play.status !== 'playing') throw new GameError(finishedText(ranked, week), 409);
+  // the weekly challenge has one shot fewer, and one set of shots per player for the whole week
+  const maxShots = week ? WEEKLY_SHOTS : MAX_SHOTS;
   const placement = parsePlacement(level, raw, play.helpers);
   const meta = await store.getShotMeta(day, pid);
   checkClock(level, placement.t, proof.slow === true, now, meta.lastT);
@@ -243,7 +310,7 @@ export async function shoot(pidIn: string | null, raw: unknown, rawDay?: unknown
     }
   }
   const shot = await store.reserveShot(day, pid);
-  if (shot > MAX_SHOTS) throw new GameError(ranked ? 'No shots left today.' : 'No shots left on this puzzle.', 409);
+  if (shot > maxShots) throw new GameError(week ? 'No shots left this week.' : ranked ? 'No shots left today.' : 'No shots left on this puzzle.', 409);
   await store.recordShot(day, pid, shot, res.result, placement.t);
   // the energized laser blows up every asteroid the beam hits; they stay gone for later shots
   const destroyed = play.helpers.includes('energized') ? res.rocksHit : [];
@@ -253,10 +320,11 @@ export async function shoot(pidIn: string | null, raw: unknown, rawDay?: unknown
   if (res.result === 'hit') {
     score = scoreFor(shot, play.helpers);
     status = 'won';
-    await store.finish(day, pid, 'won', score, ranked);
-  } else if (shot === MAX_SHOTS) {
-    status = 'lost';
-    await store.finish(day, pid, 'lost', 0, ranked);
+  } else if (shot === maxShots) status = 'lost';
+  if (status !== 'playing') {
+    // the weekly challenge has its own board (written with the result, in one go): it adds nothing
+    // to the day or all-time boards or the streak
+    await store.finish(day, pid, status, score, ranked && !week, week);
   }
   return { shot, result: res.result, bounces: res.bounces, hitName: res.hitName, destroyed, score, status, play: await store.getPlay(day, pid), streak: await store.getStreak(pid, currentDay()), name: await store.getName(pid) };
 }
@@ -363,7 +431,22 @@ export async function voyageShot(pidIn: string | null, rawN: unknown, raw: unkno
   return { result: res.result, bounces: res.bounces, hitName: res.hitName, shots, status, stars, best: row.stars[n] ?? 0, unlocked: row.unlocked, starsByLevel: row.stars };
 }
 
+/**
+ * What the daily cron prepares: today, tomorrow, this week's challenge and, from Thursday, next
+ * week's (it comes out on Saturday; two chances in case one run fails or times out).
+ */
+export function levelsToWarm(today: string): string[] {
+  const later = (n: number) => new Date(Date.parse(today + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+  const weeks = [...new Set([today, later(1), later(2)].map(weekStart))].filter((w) => w >= WEEKLY_LAUNCH).map(weeklyKey);
+  return [today, later(1), ...weeks];
+}
+
 export async function leaderboard(pid: string | null, scope: unknown, day = currentDay()) {
+  if (scope === WEEK) {
+    // this week's challenge: the board of the week that started on the last Saturday
+    const start = weekStart(day);
+    return { scope: WEEK, day, week: weeklyNumber(start), ...(await getStore().board('week', start, pid)) };
+  }
   const s = scope === 'all' ? 'all' : scope === 'voyage' ? 'voyage' : 'day';
   return { scope: s, day, ...(await getStore().board(s, day, pid)) };
 }

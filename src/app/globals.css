@@ -135,6 +135,21 @@ tr.gap td { text-align: center; color: var(--dim); padding: 2px; border: none; }
 
 /* More puzzles: Voyage level map and past days */
 .meta.mode { color: var(--gold); }
+/* the links under the date: at least 24 px tall, so they are easy to tap */
+.meta-link { justify-self: start; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; min-height: 24px; display: inline-flex; align-items: center; text-align: left; }
+
+/* Small phones: the lines under the wordmark wrap and that column gives way, so the Leaderboard and
+   More puzzles chips stay on screen on one row (two rows would push them under the Helpers toggle). */
+.top > .brand { min-width: 0; }
+.top > .right { flex-shrink: 0; }
+@media (max-width: 480px) {
+  .top .meta { white-space: normal; overflow-wrap: anywhere; }
+}
+@media (max-width: 360px) {
+  .top { gap: 8px; }
+  .top .chip { padding: 5px 9px; font-size: 11px; }
+  .wordmark { font-size: 18px; letter-spacing: 0.24em; }
+}
 .more { gap: 12px; }
 .chapter { display: grid; gap: 6px; margin-bottom: 12px; }
 .chapter h3 { margin: 0; font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; color: var(--dim); }

@@ -18,6 +18,8 @@ const APP_PH = `http://localhost:${PORT_PH}`;
 const NAME_RE = /^(Nova|Comet|Quasar|Pulsar|Nebula|Meteor|Photon|Zenith|Orion|Vega) \d{4,6}$/;
 const voyageLevels = JSON.parse(fs.readFileSync(path.join(ROOT, 'src/game/voyage-levels.json'), 'utf8'));
 const utcDay = (d = new Date()) => d.toISOString().slice(0, 10);
+/** The Saturday (UTC) the week of `day` started on: the weekly challenge's week (as in rules.ts). */
+const weekStart = (day) => { const d = new Date(day + 'T00:00:00Z'); return utcDay(new Date(d.getTime() - ((d.getUTCDay() + 1) % 7) * 86400000)); };
 
 const { chromium, devices } = loadPlaywright();
 const r = reporter();
@@ -54,8 +56,8 @@ const shares = (page) => page.evaluate(() => ({ shares: window.__shares, copies:
 const SITE = 'https://orbitpuzzle.com';
 
 /** A brand-new visitor: fresh cookies and storage, on a phone (most players are). */
-async function visitor(base, { init, share = 'none' } = {}) {
-  const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1, baseURL: base, permissions: ['clipboard-read', 'clipboard-write'] });
+async function visitor(base, { init, share = 'none', viewport } = {}) {
+  const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1, baseURL: base, permissions: ['clipboard-read', 'clipboard-write'], ...(viewport ? { viewport } : {}) });
   // a real phone exposes neither webdriver nor userAgentData (whose brands say HeadlessChrome here);
   // posthog-js drops every event from a browser that looks automated
   // Playwright also hands a page that is unloading (navigating away) the desktop HeadlessChrome user
@@ -216,6 +218,7 @@ async function linkPreviews() {
     { name: 'today (/ and /?ref=share)', urls: ['/', '/?ref=share'], q: { mode: 'daily', day: today } },
     { name: 'a past day (?day=)', urls: [`/?day=${yesterday}`, `/?ref=share&day=${yesterday}`], q: { mode: 'archive', day: yesterday } },
     { name: 'a Voyage level (?voyage=)', urls: ['/?voyage=7', '/?ref=share&voyage=7'], q: { mode: 'voyage', level: '7' } },
+    { name: 'the weekly challenge (?week=)', urls: ['/?week=1', '/?ref=share&week=1'], q: { mode: 'weekly', week: weekStart(today) } },
   ];
   for (const s of shapes) {
     await r.check(`link preview: ${s.name} carries og:image and twitter:image for its own 1200x630 PNG`, async () => {
@@ -232,7 +235,7 @@ async function linkPreviews() {
     });
   }
   await r.check('link preview: puzzles that are not out yet, or do not exist, get no image', async () => {
-    for (const q of [`mode=daily&day=${utcDay(new Date(Date.now() + 2 * 86400000))}`, 'mode=archive&day=2020-01-01', 'mode=voyage&level=0', 'mode=nope']) {
+    for (const q of [`mode=daily&day=${utcDay(new Date(Date.now() + 2 * 86400000))}`, 'mode=archive&day=2020-01-01', 'mode=voyage&level=0', `mode=weekly&week=${weekStart(utcDay(new Date(Date.now() + 7 * 86400000)))}`, 'mode=weekly&week=2020-01-04', 'mode=nope']) {
       const res = await fetch(`${APP}/og?${q}`);
       assert(res.status === 404, `/og?${q} answered ${res.status}, not 404`);
     }
@@ -453,6 +456,102 @@ async function voyageFlow() {
     assert(!errors.length, 'page error: ' + errors[0]);
   });
   await voyagePage?.ctx.close();
+}
+
+// ---- the weekly challenge ----
+
+async function weeklyFlow() {
+  await r.check('weekly: offered next to today\'s puzzle, two shots, then a Weekly #N result card, share text and its own board', async () => {
+    const { ctx, page, errors } = await visitor(APP);
+    await openPuzzle(page, '/', 'Daily #');
+    const chip = page.getByRole('button', { name: /^Weekly #\d+ challenge/ });
+    await chip.waitFor({ timeout: 10000 });
+    const n = Number((await chip.textContent()).match(/\d+/)[0]);
+    await chip.click();
+    // the first visit of the week waits for the generator (several boards are tried)
+    await fireButton(page).waitFor({ timeout: 60000 });
+    await page.locator('.meta', { hasText: `Weekly #${n} · week of` }).first().waitFor({ timeout: 60000 });
+    assert(new URLSearchParams(new URL(page.url()).search).get('week') === String(n), `the address is ${page.url()}, not ?week=${n}`);
+    assert(await page.locator('.pips .pip').count() === 2, `the weekly challenge shows ${await page.locator('.pips .pip').count()} shots, not 2`);
+    const answers = await playToEnd(page);
+    const sent = answers.filter((a) => a.status === 200);
+    // each shot names the week the page loaded, so a shot fired after Saturday 00:00 UTC cannot land on the next week
+    const weekKey = `week-${weekStart(utcDay())}`;
+    assert(sent.length === 2 && sent.every((a) => a.request.day === weekKey), `expected two shots sent for day=${weekKey}, got ${sent.map((a) => a.request.day).join(', ')}`);
+    assert(sent[1].body.status === 'lost', `after two misses the game is ${sent[1].body.status}, not lost`);
+    await page.locator('#resTitle', { hasText: `Weekly #${n}` }).waitFor({ timeout: 15000 });
+    assert(await page.locator('.card .facts', { hasText: '2/2' }).count() === 1, 'the result card does not say 2/2 shots');
+    // the share text, copied as is (no share sheet in this browser)
+    const text = (await page.locator('.card .share').textContent()).trim();
+    const lines = text.split('\n');
+    assert(lines[0] === `ORBIT Weekly #${n} 🌌`, `share text starts ${JSON.stringify(lines[0])}`);
+    assert(lines[1].startsWith('🟥🟥 '), `share text squares ${JSON.stringify(lines[1])}`);
+    assert(lines.at(-1) === `${SITE}/?ref=share&week=${n}`, `share link is ${lines.at(-1)}`);
+    await page.locator('.card').getByRole('button', { name: 'Copy result', exact: true }).click();
+    await page.waitForFunction(() => window.__copies.length > 0, null, { timeout: 5000 });
+    assert((await shares(page)).copies[0] === text, 'Copy result did not copy the text on the card');
+    // a third shot is refused: one set of shots per player per week
+    const post = (day) => page.evaluate((d) => fetch('/api/shot', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-orbit-pid': localStorage.getItem('orbit:pid') }, body: JSON.stringify({ day: d, placement: { moon: { x: 0, z: 0 }, angle: 0 }, moves: 1 }) }).then(async (x) => ({ status: x.status, error: (await x.json()).error })), day);
+    const again = await post(weekKey);
+    assert(again.status === 409 && /already finished/.test(again.error), `a third weekly shot was answered ${again.status} ${again.error}`);
+    // a shot for last week (a board left open over Saturday 00:00 UTC), or for a bare "week", is told the week has ended
+    const lastWeek = `week-${weekStart(utcDay(new Date(Date.now() - 7 * 86400000)))}`;
+    for (const d of [lastWeek, 'week']) {
+      const old = await post(d);
+      assert(old.status === 409 && /has ended/.test(old.error), `a shot for ${d} was answered ${old.status} ${old.error}, not 409 "has ended"`);
+    }
+    // the week board lists the pilot; the day board does not
+    const week = await pageJson(page, '/api/leaderboard?scope=week');
+    assert(week.scope === 'week' && week.week === n && week.me?.you && week.me.score === 0, `the week board has ${JSON.stringify(week.me)} for the pilot (week ${week.week})`);
+    const day = await pageJson(page, '/api/leaderboard?scope=day');
+    assert(!day.me, 'the weekly game put the pilot on today\'s board');
+    // the result card's Leaderboard opens on the This week tab, with the pilot's row
+    await page.locator('.card').getByRole('button', { name: 'Leaderboard', exact: true }).click();
+    await page.getByRole('tab', { name: /This week/, selected: true }).waitFor({ timeout: 10000 });
+    await page.locator('tr.you').waitFor({ timeout: 10000 });
+    // the week board shows rank, pilot and points: games played and the best streak are daily figures
+    const heads = (await page.locator('.card.board thead th').allTextContents()).map((t) => t.trim());
+    assert(JSON.stringify(heads) === JSON.stringify(['#', 'Pilot', 'Points']), `the week board's columns are ${heads.join(', ')}`);
+    assert(await page.locator('.card.board tr.you td').count() === 3, 'the pilot\'s row on the week board does not have 3 cells');
+    assert(!errors.length, 'page error: ' + errors[0]);
+    await ctx.close();
+  });
+}
+
+// ---- the header on small phones ----
+
+async function phoneHeader() {
+  const yesterday = utcDay(new Date(Date.now() - 86400000));
+  for (const width of [360, 320]) {
+    await r.check(`phone header: at ${width} px, Leaderboard and More puzzles stay on screen, the links are at least 24 px tall, and the header Leaderboard chip opens the board on /, ?week= and ?day=`, async () => {
+      const { ctx, page, errors } = await visitor(APP, { viewport: { width, height: Math.round(width * 2) } });
+      for (const [url, metaText] of [['/', 'Daily #'], ['/?week=1', 'Weekly #'], [`/?day=${yesterday}`, 'Archive']]) {
+        await page.goto(url);
+        await fireButton(page).waitFor({ timeout: 60000 });
+        await page.locator('.meta', { hasText: metaText }).first().waitFor({ timeout: 60000 });
+        const header = page.locator('header.top');
+        for (const name of ['Leaderboard', 'More puzzles']) {
+          const box = await header.getByRole('button', { name, exact: true }).boundingBox();
+          assert(box, `${url}: the header has no ${name} chip`);
+          assert(box.x >= 0 && box.x + box.width <= width + 0.5, `${url} at ${width} px: the ${name} chip spans ${Math.round(box.x)} to ${Math.round(box.x + box.width)} px, off screen`);
+        }
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+        assert(overflow <= 0, `${url} at ${width} px: the page is ${overflow} px wider than the screen`);
+        for (const link of await header.locator('.meta-link').all()) {
+          const b = await link.boundingBox();
+          assert(b && b.height >= 24, `${url} at ${width} px: "${(await link.textContent()).trim()}" is ${b && Math.round(b.height)} px tall, under 24`);
+          assert(b.x + b.width <= width + 0.5, `${url} at ${width} px: "${(await link.textContent()).trim()}" runs off screen`);
+        }
+        // a real tap on the chip (not a click through anything covering it) opens the board
+        await header.getByRole('button', { name: 'Leaderboard', exact: true }).tap();
+        await page.locator('#lbTitle').waitFor({ timeout: 10000 });
+        await page.locator('.card.board').getByRole('button', { name: 'Close', exact: true }).click();
+        await page.locator('#lbTitle').waitFor({ state: 'detached', timeout: 10000 });
+      }
+      assert(!errors.length, 'page error: ' + errors[0]);
+      await ctx.close();
+    });
+  }
 }
 
 // ---- analytics ----
@@ -757,6 +856,8 @@ async function main() {
     await dailyFlows();
     await archiveFlow();
     await voyageFlow();
+    await weeklyFlow();
+    await phoneHeader();
     await r.check('with no analytics key, no request leaves the site', async () => {
       assert(!external.size, `requests went to ${[...external].join(', ')}`);
       const sent = fs.readFileSync(mockLog, 'utf8').trim();
