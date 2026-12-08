@@ -2,12 +2,12 @@
 // board), the server rules (two shots, one set per week, the same anti-cheat checks), its own
 // leaderboard scope, and the share text.
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { trace } from '@/game/engine';
+import { orbitClock, trace } from '@/game/engine';
 import { generateWeekly, piecesOn, weeklyFeatures, weeklyPairs, ORBIT_PERIOD, WEEKLY_ATTEMPTS, WEEKLY_TUNING, type Feature } from '@/game/generate';
 import { MAX_SHOTS, WEEKLY_SHOTS, shareUrl, shotsFor, weekOfKey, weekStart, weeklyKey, weeklyNumber, weeklyShareText } from '@/game/rules';
 import { previewForPage, previewFromImageQuery, previewImagePath, previewPageUrl, previewText } from '@/game/preview';
 import { MemoryStore, setStoreForTests } from '@/server/store';
-import { applyHelper, cachedOrBuilt, forgetLevelsForTests, leaderboard, levelFor, levelsToWarm, parsePlacement, resolveDay, shoot, today } from '@/server/game';
+import { applyHelper, cachedOrBuilt, forgetLevelsForTests, leaderboard, levelFor, levelsToWarm, parsePlacement, resolveDay, shoot, today, voyage } from '@/server/game';
 import * as todayRoute from '@/app/api/today/route';
 import * as shotRoute from '@/app/api/shot/route';
 import * as helperRoute from '@/app/api/helper/route';
@@ -208,6 +208,27 @@ describe('cold generation', () => {
     expect(set.mock.calls.filter(([k]) => k === `level:v5:${DAY}`)).toHaveLength(1);
     expect(store.locks.size).toBe(0); // let go once built
   }, 120000);
+
+  test('a slow cold build does not put the page\'s moon clock behind: `now` is the time the answer leaves, and its shots are accepted', async () => {
+    let clock = NOW;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      // the store read and build take 45 s (a cold weekly board on a slow server)
+      const get = store.getCached.bind(store);
+      vi.spyOn(store, 'getCached').mockImplementation(async (k) => { clock += 45_000; return get(k); });
+      const t = await today('slow', 'week');
+      expect(t.now).toBe(clock);
+      // the page fires at once, with the moons where its clock (server now + elapsed) shows them
+      const miss = { moon: t.level.moon.start, angle: t.level.moon.startAngle, t: orbitClock(t.level, t.now) };
+      expect(await shoot('slow', miss, t.level.day, { moves: 1 }, clock)).toMatchObject({ shot: 1 });
+      // Voyage levels past the prebuilt ones are built on first use too
+      const name = store.getName.bind(store);
+      vi.spyOn(store, 'getName').mockImplementation(async (p) => { clock += 45_000; return name(p); });
+      expect((await voyage('slow')).now).toBe(clock);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 180000);
 
   test('while another server holds the lock, a request waits, and gives up with 503 rather than building', async () => {
     await store.lock('level:v5:x', 'other-server', 50);
