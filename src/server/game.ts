@@ -141,7 +141,7 @@ async function playFor(day: string, pid: string): Promise<Play> {
   return done ? { ...play, status: done.status, score: done.score } : play;
 }
 
-export async function today(pid: string | null, rawDay?: unknown, now = Date.now()): Promise<TodayPayload> {
+export async function today(pid: string | null, rawDay?: unknown, at?: number): Promise<TodayPayload> {
   const { day, ranked } = resolveDay(rawDay);
   const { level } = await levelFor(day);
   const store = getStore();
@@ -149,6 +149,9 @@ export async function today(pid: string | null, rawDay?: unknown, now = Date.now
   const name = pid ? await store.getName(pid) : null;
   // the streak is about today: an archive day shows the streak as it stands now
   const streak = pid ? await store.getStreak(pid, currentDay()) : { current: 0, best: 0 };
+  // read the clock only now: a cold board can take many seconds to build, and the page sets its moon
+  // clock from this, so a time from the start of the request would leave every shot "moons have moved"
+  const now = at ?? Date.now();
   if (pid && play.status === 'playing') await store.markSeen(day, pid, now);
   return { level, me: { name, play, streak }, archive: !ranked, now };
 }
@@ -381,18 +384,20 @@ async function syncVoyageScore(pid: string, row: VoyageRow) {
 }
 
 /** A Voyage level (by default the furthest one open) and the player's progress. */
-export async function voyage(pid: string | null, rawN?: unknown, now = Date.now()): Promise<VoyagePayload> {
+export async function voyage(pid: string | null, rawN?: unknown, at?: number): Promise<VoyagePayload> {
   const row = pid ? await getStore().getVoyage(pid) : null;
   const unlocked = row?.unlocked ?? 1;
   const n = voyageNumber(rawN, unlocked);
   if (n > unlocked) throw new GameError(`Clear level ${unlocked} first.`, 403);
   const { level } = await voyageLevelFor(n);
+  const name = pid ? await getStore().getName(pid) : null;
+  // after the (possibly cold) build, for the same reason as in today()
+  const now = at ?? Date.now();
   // an attempt that ended (a hit, or every shot used) is over: the level starts fresh
   const a = row?.attempt;
   const shots = a && a.n === n && a.shots.length < MAX_SHOTS && !a.shots.includes('hit') ? a.shots : [];
   // remember when the level was first opened, to turn away wins faster than a pilot can aim
   if (pid && row && row.seen?.n !== n) await getStore().setVoyage(pid, { ...row, seen: { n, ms: now } });
-  const name = pid ? await getStore().getName(pid) : null;
   return { level, n, unlocked, stars: row?.stars ?? {}, shots, info: voyageInfo(n), now, name };
 }
 

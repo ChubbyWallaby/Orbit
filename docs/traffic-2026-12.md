@@ -47,6 +47,8 @@ Checked on production (`orbitpuzzle.com` and `orbit-xi-eight-25.vercel.app`, cur
 - No `noindex` on real pages (only on the 404 page, as normal). `robots.txt` is Cloudflare's managed content-signals file: comments only, no `Disallow`, so it blocks nothing. There is no `sitemap.xml` and no canonical link, but there never was, so neither is a regression.
 - Commits since 25 Nov (#19–#28) add the Meta Pixel, PostHog, sharing, previews, reminders and the weekly challenge. #28 fixed a home-page metadata error on 30 Nov, after the drop had already happened (Meta referrers hit 0 on 28 Nov) and with no runtime errors recorded since.
 
+One real bug turned up while this pull request ran CI, and it is fixed here. It did not cause the drop. When a board is built cold (a weekly challenge nobody has opened yet, or a Voyage level past the 60 prebuilt ones), `/api/today` and `/api/voyage` told the page the server time from *before* the build. If the build took more than 10 seconds, the page's moon clock ran behind the server's for the rest of the visit, and every shot was refused with "The moons have moved since you aimed". The cron builds the weekly challenge ahead of time, so on production this could only hit the first player of a cold board on a slow server. CI hit it on a slow runner (`verify` on this PR, weekly browser check: 409). The time is now read after the build, and a unit test in `tests/weekly.test.ts` reproduces a 45-second build (red before the fix, green after).
+
 Not available to this investigation: Meta ad spend by day (the ads connector's monthly quota was used up), Google Search Console (not connected), PostHog (no access from here). The Vercel referrer and device numbers above are enough to explain the drop on their own.
 
 ## Why it fell
